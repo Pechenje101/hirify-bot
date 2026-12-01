@@ -7,6 +7,11 @@
    HTML хранится в БД — кнопка переживает рестарты ранов), публикация —
    только по нажатию (resolve_digest). Пустых сводок («за день не было
    вакансий») больше нет вовсе.
+   Состав — строго КАЛЕНДАРНЫЙ ДЕНЬ по МСК (00:00 → момент сводки): в
+   «Вакансии дня — 27 ноября» попадают только посты, вышедшие 27 ноября
+   (правка 27.11 — раньше окно шло «от последнего нажатия кнопки», и
+   необработанный проект тащил в сводку посты прошлых дней). Хвост
+   «Всего за день: N» убран по просьбе владельца 27.11.
 2) НЕДЕЛЬНАЯ АНАЛИТИКА ВЛАДЕЛЬЦУ (воскресенье 20:00 МСК, WEEK_REPORT_HOUR=0
    — выключить): посты за неделю и состояние конвейера (очередь/закрытые/
    отклонённые). Компасс содержания. Приходит ТОЛЬКО владельцу в личку.
@@ -35,6 +40,8 @@ log = logging.getLogger("hirify.reports")
 # Сколько вакансий влезает в вечерний дайджест (одним постом, читается сверху)
 DIGEST_ITEMS_MAX = 10
 
+_MSK = timezone(timedelta(hours=3))
+
 _MONTHS_RU = ("января", "февраля", "марта", "апреля", "мая", "июня",
               "июля", "августа", "сентября", "октября", "ноября", "декабря")
 
@@ -54,15 +61,23 @@ def channel_post_link(link_base: str, msg_id: int) -> str:
     return f"{link_base.rstrip('/')}/{int(msg_id)}"
 
 
-def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime,
-                           total: int | None = None) -> str:
+def _day_start_utc_iso(now_msk: datetime) -> str:
+    """Начало текущих суток по МСК как UTC ISO — окно вечернего дайджеста.
+
+    now_msk — «московские часы» (из _msk_now; tzinfo может быть любым —
+    берём только показания). Возвращаемая строка сравнивается с posted_at
+    (UTC ISO того же формата) лексикографически корректно.
+    """
+    naive = now_msk.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    return naive.replace(tzinfo=_MSK).astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime) -> str:
     """Карточка вечернего дайджеста канала: заголовок-ссылка на каждый пост.
 
     rows — db.posted_since(): {job_id, title, company, salary, chan_msg_id}
-    (уже с LIMIT — показываем не больше DIGEST_ITEMS_MAX). total — сколько
-    постов вышло за окно ВСЕГО (db.posted_count_since, включая закрытые);
-    None — считаем по самим строкам. Порядок старые→новые (как читается
-    канал за день). Ссылки на посты работают и в публичном канале
+    (уже с LIMIT — показываем не больше DIGEST_ITEMS_MAX). Порядок старые→новые
+    (как читается канал за день). Ссылки на посты работают и в публичном канале
     (t.me/<имя>/<id>), и в приватном (t.me/c/<внутренний id>/<id> —
     открывается у подписчиков).
     """
@@ -81,10 +96,7 @@ def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime,
         if meta:
             line += f" — <i>{E(meta)}</i>"
         lines.append(line)
-    if total is None:
-        total = len(rows)
-    tail = f"\nВсего за день: {total}" if total > len(items) else ""
-    return head + "\n" + "\n".join(lines) + tail
+    return head + "\n" + "\n".join(lines)
 
 
 def render_week_report(db, now_msk: datetime) -> str:
@@ -128,10 +140,14 @@ def digest_keyboard(day: str) -> InlineKeyboardMarkup:
     ]])
 
 
-def _close_digest_window(db) -> None:
-    """Решение по дайджесту принято: окно закрываем «сейчас» (посты,
-    вошедшие в решённую сводку, завтра не повторятся), проект из БД убираем."""
-    db.set_setting("chandigest_since", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+def _drop_digest_draft(db) -> None:
+    """Решение по дайджесту принято — проект из БД убираем.
+
+    Окно сводки — календарный день МСК, поэтому посты решённого проекта
+    завтра и так не повторятся: ничего «закрывать» не нужно (раньше здесь
+    двигался chandigest_since — из-за него необработанный проект тащил
+    в следующую сводку посты прошлых дней).
+    """
     db.set_setting("chandigest_draft", "")
     db.set_setting("chandigest_draft_date", "")
 
@@ -157,7 +173,7 @@ async def resolve_digest(action: str, day: str, services) -> str:
     if day != draft_day:
         return "stale"
     if action == "no":
-        _close_digest_window(db)
+        _drop_digest_draft(db)
         return "rejected"
     target = moderation_target(cfg, db)
     if not target:
@@ -167,7 +183,7 @@ async def resolve_digest(action: str, day: str, services) -> str:
     except Exception as e:  # noqa: BLE001 — пост не ушёл: панель остаётся для повтора
         log.warning("Публикация дайджеста в канал %s не прошла: %s", target, e)
         return "fail"
-    _close_digest_window(db)
+    _drop_digest_draft(db)
     return "ok"
 
 
@@ -185,13 +201,11 @@ async def maybe_scheduled(cfg, db, sender) -> None:
     if target and cfg.chan_digest_hour > 0 and msk.hour >= cfg.chan_digest_hour:
         today = msk.date().isoformat()
         if db.get_setting("chandigest_date", "") != today:
-            since = db.get_setting("chandigest_since", "") or (
-                datetime.now(timezone.utc) - timedelta(days=1)
-            ).isoformat(timespec="seconds")
+            # окно — строго текущие сутки по МСК: в сводке «за 27 ноября»
+            # только посты, вышедшие 27 ноября (правка 27.11)
+            since = _day_start_utc_iso(msk)
             rows = db.posted_since(since, DIGEST_ITEMS_MAX)
-            # полный счётчик — «Всего за день: N» даже когда показываем 10
-            total = db.posted_count_since(since)
-            if not rows and not total:
+            if not rows:
                 # постить нечего: пустой «сводки дня» в канал не будет вовсе.
                 # Маркер дня НЕ ставим — появится пост, предложим тем же вечером
                 log.debug("Дайджест: постов с %s нет — проект не формирую", since)
@@ -201,7 +215,7 @@ async def maybe_scheduled(cfg, db, sender) -> None:
             else:
                 try:
                     html = render_channel_digest(
-                        rows, await _link_base(sender.bot, target), msk, total=total)
+                        rows, await _link_base(sender.bot, target), msk)
                     # проект в БД переживает рестарты ранов: кнопка достанет
                     # его и после замещения, ровно как отправлено в превью
                     db.set_setting("chandigest_draft", html)

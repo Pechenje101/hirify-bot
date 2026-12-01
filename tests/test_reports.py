@@ -86,20 +86,14 @@ def test_render_channel_digest_links_and_escaping():
     db.close()
 
 
-def test_render_channel_digest_shows_total_over_limit_overflow():
-    """Показываем максимум 10 позиций, но «Всего за день: N» честно говорит,
-    сколько вышло постов (раньше rows обрезался SQL LIMIT'ом и хвост
-    «Всего за день» никогда не рисовался)."""
+def test_render_channel_digest_no_total_tail():
+    """Хвост «Всего за день: N» убран по просьбе владельца 27.11: карточка
+    показывает до 10 позиций и всё — без сводного счётчика в конце."""
     db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 12)
     rows = db.posted_since("2000-01-01", 10)   # SQL уже обрезал до 10
-    total = db.posted_count_since("2000-01-01")
-    assert total == 12
-    html = render_channel_digest(rows, "https://t.me/x", msk(), total=total)
-    assert "Всего за день: 12" in html
-    assert html.count("<a href=") == 10       # в карточке — только первые 10
-    # без явного total — старое поведение (хвост не рисуем)
-    html2 = render_channel_digest(rows, "https://t.me/x", msk())
-    assert "Всего за день" not in html2
+    html = render_channel_digest(rows, "https://t.me/x", msk())
+    assert "Всего за день" not in html          # хвоста больше нет
+    assert html.count("<a href=") == 10         # в карточке — первые 10
     db.close()
 
 
@@ -230,23 +224,52 @@ def _services(db, sender=None):
                            sender=sender or FakeSender())
 
 
+def test_digest_window_is_calendar_day():
+    """Состав дайджеста — календарный день МСК, а не «от последней кнопки»
+    (правка 27.11): необработанный проект больше не тащит в сводку посты
+    прошлых дней — chandigest_since в отборе не участвует вовсе."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 3)
+    db.set_setting("post_channel_id", str(CHANNEL))
+    # «окно от кнопки» — древнее: при старой логике сводка вобрала бы всё
+    db.set_setting("chandigest_since", "2026-11-01T00:00:00+00:00")
+    # пост 1 — позавчерашний (мимо); пост 2 — ровно полночь текущих суток
+    # по МСК (граница окна, должен попасть); пост 3 — «сейчас» (в деле)
+    db.conn.execute(
+        "UPDATE jobs SET posted_at='2026-11-06T10:00:00+00:00' WHERE job_id=1001")
+    db.conn.execute(
+        "UPDATE jobs SET posted_at='2026-11-07T21:00:00+00:00' WHERE job_id=1002")
+    db.conn.commit()
+    sender = FakeSender()
+    import app.reports as R
+    orig = R._msk_now
+    R._msk_now = lambda: msk()          # воскресенье 8.11.2026, 21:05 МСК
+    try:
+        asyncio.run(maybe_scheduled(make_cfg(week_hour=0), db, sender))
+        assert len(sender.texts) == 1   # проект дайджеста — владельцу
+        draft = db.get_setting("chandigest_draft", "")
+        assert "ChainX 1" not in draft  # пост до начала суток МСК — мимо
+        assert "ChainX 2" in draft      # 00:00 МСК текущего дня — граница, в деле
+        assert "ChainX 3" in draft      # свежий пост — в деле
+    finally:
+        R._msk_now = orig
+    db.close()
+
+
 def test_resolve_digest_approve_posts_to_channel():
-    """«Опубликовать» — проект уходит в канал ровно как в превью, окно закрыто."""
+    """«Опубликовать» — проект уходит в канал ровно как в превью, проект снят."""
     db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"))
     db.set_setting("post_channel_id", str(CHANNEL))
     db.set_setting("chandigest_draft", "сводка")
     db.set_setting("chandigest_draft_date", "2026-11-08")
     sender = FakeSender()
-    since_before = db.get_setting("chandigest_since", "")
     assert asyncio.run(resolve_digest("ok", "2026-11-08", _services(db, sender))) == "ok"
     assert sender.texts == [(CHANNEL, "сводка", None)]
-    assert db.get_setting("chandigest_draft", "") == ""
-    assert db.get_setting("chandigest_since", "") != since_before   # окно закрыто
+    assert db.get_setting("chandigest_draft", "") == ""   # проект снят
     db.close()
 
 
 def test_resolve_digest_reject_and_stale():
-    """Отказ: в канал не уходит, окно закрыто; чужая дата — панель устарела."""
+    """Отказ: в канал не уходит, проект снят; чужая дата — панель устарела."""
     db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"))
     db.set_setting("post_channel_id", str(CHANNEL))
     db.set_setting("chandigest_draft", "сводка")
@@ -255,11 +278,10 @@ def test_resolve_digest_reject_and_stale():
     # чужая дата — ничего не меняется
     assert asyncio.run(resolve_digest("ok", "2026-11-07", _services(db, sender))) == "stale"
     assert sender.texts == [] and db.get_setting("chandigest_draft", "") == "сводка"
-    # отказ: в канал не уходит, проект снят, окно закрыто
+    # отказ: в канал не уходит, проект снят
     assert asyncio.run(resolve_digest("no", "2026-11-08", _services(db, sender))) == "rejected"
     assert sender.texts == []
     assert db.get_setting("chandigest_draft", "") == ""
-    assert db.get_setting("chandigest_since", "") != ""
     # проекта больше нет — повторное нажатие ни к чему не приводит
     assert asyncio.run(resolve_digest("ok", "2026-11-08", _services(db, sender))) == "nodraft"
     db.close()
