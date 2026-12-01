@@ -8,10 +8,12 @@
 Telegram недоступны, поэтому «объём» даём панелями — современные клиенты
 рисуют blockquote с фоном и акцентной полосой, а details — сворачиваемым.
 
-Ритм rich-карточки: заголовок → компания · раздел → зарплата → таблица
-фактов → разделитель <hr/> → описание (тизер + сворачиваемый блок с ПОЛНЫМ
-текстом) → панель рекрутера → сворачиваемые доп. контакты → кнопки-действия →
-мелкий футер <footer> («опубликовано DD.MM.YYYY» — точная дата публикации;
+Ритм rich-карточки: заголовок (очищенный clean_title — без эмодзи и
+хэштег-хвостов каналов-источников) → компания · раздел → 💵 зарплата → таблица
+фактов (занятость и грейд — отдельными строками) → разделитель <hr/> → описание
+(тизер + сворачиваемый блок с ПОЛНЫМ текстом) → панель рекрутера →
+сворачиваемые доп. контакты → кнопки-действия → мелкий футер <footer>
+(«опубликовано DD.MM.YYYY» — точная дата публикации;
 без упоминания источника: карточка самодостаточна, весь текст вакансии внутри).
 Тонкая линия <hr/> и приглушённый <footer> — поддерживаются Rich HTML
 (Bot API 10.1–10.3) и дают «дыхание» композиции без CSS.
@@ -38,7 +40,7 @@ import html as html_mod
 import re
 from datetime import date
 
-from .parsing import TGContact, Vacancy
+from .parsing import TGContact, Vacancy, clean_title
 
 E = html_mod.escape
 
@@ -182,9 +184,14 @@ def _head_parts(v: Vacancy) -> list[str]:
     return head
 
 
-def _facts_rows(v: Vacancy, include_employment: bool = True) -> list[tuple[str, str]]:
-    """Строки фактов «подпись → значение» (общие для rich-таблицы и классики).
+def _facts_rows(v: Vacancy, include_employment: bool = True,
+                 include_skills: bool = True) -> list[tuple[str, str]]:
+    """Строки фактов «подпись → значение» (общие для rich-таблицы, классики
+    и пузыря).
 
+    Грейд — отдельной строкой (правка 27.11): это второй по важности фильтр
+    после зарплаты, в одной строке с занятостью он терялся. include_skills=False
+    — пузырь рисует навыки чипами отдельным блоком, а не строкой фактов.
     Дату публикации в таблицу сознательно не кладём — она живёт в футере
     карточки («опубликовано DD.MM.YYYY»), не смешиваясь с фактами о работе.
     """
@@ -195,12 +202,14 @@ def _facts_rows(v: Vacancy, include_employment: bool = True) -> list[tuple[str, 
     if v.location:
         rows.append(("Локация", E(v.location)))
     if include_employment:
-        emp = " · ".join(x for x in [v.employment_type, v.grade] if x)
-        if emp:
-            rows.append(("Занятость", E(emp)))
-    skills = _skills_line(v)
-    if skills:
-        rows.append(("Навыки", skills))
+        if v.employment_type:
+            rows.append(("Занятость", E(v.employment_type)))
+        if v.grade:
+            rows.append(("Грейд", E(v.grade)))
+    if include_skills:
+        skills = _skills_line(v)
+        if skills:
+            rows.append(("Навыки", skills))
     return rows
 
 
@@ -281,15 +290,16 @@ def render_rich_html(v: Vacancy, limit: int | None = None) -> str:
 def _rich_impl(v: Vacancy, desc_limit: int) -> str:
     parts: list[str] = []
 
-    # --- заголовок и контекст ---
-    parts.append(f"<h3>{E(v.title or 'Вакансия')}</h3>")
+    # --- заголовок и контекст (заголовок — очищенный: без эмодзи/хэштегов источника) ---
+    parts.append(f"<h3>{E(clean_title(v.title) or 'Вакансия')}</h3>")
     head = _head_parts(v)
     if head:
         parts.append("<p>" + " · ".join(head) + "</p>")
 
-    # --- зарплата: отдельная жирная строка, как ценник ---
+    # --- зарплата: отдельная жирная строка с маркером 💵 (якорь для глаза;
+    #     один эмодзи — не зоопарк) ---
     if v.salary:
-        parts.append(f"<p><b>{E(v.salary)}</b></p>")
+        parts.append(f"<p>💵 <b>{E(v.salary)}</b></p>")
 
     # --- таблица фактов: приглушённые подписи слева, значения справа ---
     rows = _facts_rows(v)
@@ -371,13 +381,13 @@ def render_classic_html(v: Vacancy, limit: int | None = None) -> str:
 def _classic_impl(v: Vacancy, desc_limit: int) -> str:
     lines: list[str] = []
 
-    # шапка
-    lines.append(f"<b>{E(v.title or 'Вакансия')}</b>")
+    # шапка (заголовок — очищенный: без эмодзи/хэштегов источника)
+    lines.append(f"<b>{E(clean_title(v.title) or 'Вакансия')}</b>")
     head = _head_parts(v)
     if head:
         lines.append(" · ".join(head))
     if v.salary:
-        lines.append(f"<b>{E(v.salary)}</b>")
+        lines.append(f"💵 <b>{E(v.salary)}</b>")
 
     # факты — панелью-цитатой
     rows = _facts_rows(v)

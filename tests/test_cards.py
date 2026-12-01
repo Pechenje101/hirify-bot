@@ -30,11 +30,13 @@ def test_rich_html_structure():
     assert "<b>ChainDemo Labs</b>" in html
     assert "Глобальная удалёнка" in html          # раздел — текстом, без эмодзи
     assert "🌍" not in html and "💼" not in html   # декоративных эмодзи нет (👤 — функциональный)
-    assert "<p><b>4 500 – 6 500 USD/мес</b></p>" in html
-    # таблица фактов с текстовыми подписями
+    assert "<p>💵 <b>4 500 – 6 500 USD/мес</b></p>" in html   # зарплата — с якорем 💵
+    # таблица фактов с текстовыми подписями; занятость и грейд — отдельные строки
     assert "<table compact>" in html
     assert "Формат" in html and "Global Remote" in html
     assert "Локация" in html and "Навыки" in html
+    assert "<td>Занятость</td><td>Full-time</td>" in html
+    assert "<td>Грейд</td><td>Senior</td>" in html
     # дата публикации — не в таблице, а в футере
     assert "Опубликовано" not in html
     assert "<hr/>" in html  # разделитель фактов и описания
@@ -202,8 +204,8 @@ def test_classic_html():
     assert html.startswith("<b>")
     assert "<b>Senior Solidity Engineer (Demo)</b>" in html
     assert 'href="https://t.me/demo_recruiter"' in html
-    # шапка и зарплата
-    assert "<b>4 500 – 6 500 USD/мес</b>" in html
+    # шапка и зарплата (💵 — якорь для глаза, заголовок и зарплата больше не сливаются)
+    assert "💵 <b>4 500 – 6 500 USD/мес</b>" in html
     assert "Глобальная удалёнка" in html
     # факты — панелью-цитатой (blockquote с подложкой в современных клиентах),
     # дата публикации — не в фактах, а в футере
@@ -348,11 +350,67 @@ def test_facts_rows_shared_between_renderers():
     labels = [lbl for lbl, _ in rows]
     assert labels[0] == "Формат"
     assert "Опубликовано" not in labels  # дата — в футере, не в фактах
+    assert labels.count("Грейд") == 1 and ("Грейд", "Senior") in rows  # отдельная строка
     assert all(val for _, val in rows), "пустых строк фактов быть не должно"
     rich = render_rich_html(DEMO)
     classic = render_classic_html(DEMO)
     for lbl, val in rows:
         assert lbl in rich and lbl in classic
+    # пузырь берёт те же факты, но без строки навыков — там чипы
+    rows_bubble = _facts_rows(DEMO, include_skills=False)
+    assert "Навыки" not in [lbl for lbl, _ in rows_bubble]
+
+
+# ------------------------------------------------------- clean_title (27.11)
+
+def test_clean_title_strips_source_noise():
+    from app.parsing import clean_title
+
+    # эмодзи-маркеры каналов-источников по краям
+    assert clean_title("📃Senior Product Manager") == "Senior Product Manager"
+    assert clean_title("🔝 IT-стажёр в Procter & Gamble") == "IT-стажёр в Procter & Gamble"
+    assert clean_title("🔥🔥 Middle+ Backend (Go) 🚀") == "Middle+ Backend (Go)"
+    # хэштег-хвосты и ведущие теги источника
+    assert clean_title("Senior Dev #Web3 #Crypto") == "Senior Dev"
+    assert clean_title("#Вакансия | Senior Dev #remote") == "Senior Dev"
+    # заголовок целиком из тегов → первый содержательный тег
+    assert clean_title("#Вакансия #MediaBuyer #TeamLead") == "MediaBuyer"
+    assert clean_title("#HIRING #remote") == "HIRING"   # всё generic — первый как есть
+    # что НЕ трогаем: кавычки, скобки, «+», «/», внутренние эмодзи, регистр
+    assert clean_title("(Senior) C++ Dev / Team Lead") == "(Senior) C++ Dev / Team Lead"
+    assert clean_title("Middle 🌍 Dev (Remote)") == "Middle 🌍 Dev (Remote)"
+    assert clean_title("SEO / SERM-специалист") == "SEO / SERM-специалист"
+    # markdown-обёртки и точка в конце
+    assert clean_title("*Senior Dev*") == "Senior Dev"
+    assert clean_title("Senior Dev.") == "Senior Dev"
+    # пусто/один мусор — не хуже исходного
+    assert clean_title("") == ""
+    assert clean_title("   ") == ""
+    assert clean_title("🔥🔥") == "🔥🔥"
+
+
+def test_render_uses_clean_title_everywhere():
+    """Мусор источника не попадает ни в один рендер — при этом сырой title
+    на месте (им считает dedup_hash, БД хранит как есть)."""
+    from app.bubble import render_bubble_caption, render_bubble_html
+    from app.parsing import TGContact, Vacancy, dedup_hash
+
+    v = Vacancy(
+        job_id=5, slug="d", url="https://t.me/x/5",
+        title="📃Senior Product Manager #Web3",
+        company="NDA", salary="$3 500 – 5 000", skills=["product", "sql", "analytics"],
+        employment_type="Full-time", grade="Senior",
+        contacts=[TGContact("username", "hr_x", "@hr_x", "https://t.me/hr_x", "contacts")],
+    )
+    rich = render_rich_html(v)
+    assert "📃" not in rich and "#Web3" not in rich
+    assert "<h3>Senior Product Manager</h3>" in rich
+    assert "💵 <b>$3 500 – 5 000</b>" in render_classic_html(v)
+    assert "<h3>Senior Product Manager</h3>" in render_bubble_html(v)
+    assert render_bubble_caption(v).startswith("Senior Product Manager")
+    # сырой заголовок не тронут — дедуп стабилен
+    assert v.title == "📃Senior Product Manager #Web3"
+    assert dedup_hash(v)
 
 
 def test_keyboard_main_button_is_primary_style():

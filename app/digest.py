@@ -28,6 +28,8 @@ from datetime import datetime, timedelta, timezone
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from .parsing import clean_title
+
 E = html_mod.escape
 
 # Сколько предвыбрать по умолчанию («предложение бота»)…
@@ -147,7 +149,7 @@ def _short_date(iso: str) -> str:
 def _button_label(row: dict, on: bool) -> str:
     mark = "✅" if on else "⬜️"
     fallback = f"Вакансия #{row.get('job_id')}"
-    t = _short_title(str(row.get("title") or fallback), _BUTTON_TITLE_MAX)
+    t = _short_title(clean_title(str(row.get("title") or "")) or fallback, _BUTTON_TITLE_MAX)
     salary = str(row.get("salary") or "").strip()
     if salary:
         return f"{mark} {t} · {salary[:12]}"
@@ -228,7 +230,7 @@ def render_digest(rows: list[dict]) -> tuple[str, InlineKeyboardMarkup | None]:
     ]
     for i, r in enumerate(rows):
         jid, url = int(r["job_id"]), str(r.get("url") or "").strip()
-        title = _short_title(str(r.get("title") or f"Вакансия #{jid}"), _CARD_TITLE_MAX)
+        title = _short_title(clean_title(str(r.get("title") or "")) or f"Вакансия #{jid}", _CARD_TITLE_MAX)
         head = f'{_BADGES[i]} <a href="{E(url)}">{E(title)}</a>' if url else f"{_BADGES[i]} {E(title)}"
         meta = " · ".join(x for x in (
             _short_title(str(r.get("company") or ""), _CARD_TITLE_MAX),

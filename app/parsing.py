@@ -611,6 +611,60 @@ def _norm_text(s: str) -> str:
     return " ".join(s.split())[:60]
 
 
+# Чистка заголовка ДЛЯ ПОКАЗА (сырой title не трогаем — им считается dedup_hash
+# и он лежит в БД): каналы-источники тащат в заголовок эмодзи-маркеры
+# («📃Senior Product Manager», «🔝 IT-стажёр») и хэштег-хвосты
+# («… #Web3 #Crypto #Funnel»). Правка 27.11 — чистая типографика карточек.
+_EDGE_NOISE = (
+    "\U0001F000-\U0001FAFF"   # эмодзи: 📃 🔝 🔍 🔥 🚀 💼
+    "\u2600-\u27BF"           # ✅ ⚡ ☑ ➡ ✨
+    "\u2B00-\u2BFF"           # ⭐ ⭕ ⬅
+    "\uFE0F\u200D"            # variation selector, ZWJ-последовательности
+    " \t|•●○▪▫◾◆◇▸▶→»«—–\\-·:,.!*_~"
+)
+_LEAD_NOISE_RE = re.compile(f"^[{_EDGE_NOISE}]+")
+_TAIL_NOISE_RE = re.compile(f"[{_EDGE_NOISE}]+$")
+_TAG_PUNCT = ".,!?:;*_~"
+# хэштеги-«обобщения»: когда заголовок целиком из тегов — пропускаем
+_GENERIC_TAGS = frozenset((
+    "вакансия", "вакансії", "работа", "требуется", "ищем", "hiring", "job", "jobs",
+    "remote", "удаленка", "удалёнка", "career", "careers", "срочно", "urgent",
+    "urgently", "hot", "open", "opening",
+))
+
+
+def clean_title(title: str) -> str:
+    """Заголовок для показа в карточке: без эмодзи/пуль по краям и без
+    хэштег-хвостов источника.
+
+    «📃Senior Product Manager» → «Senior Product Manager»;
+    «Senior Dev #Web3 #Crypto» → «Senior Dev»;
+    «#Вакансия #MediaBuyer #TeamLead» → «MediaBuyer» (первый содержательный
+    тег). Кавычки, скобки, «+», «/», внутренние эмодзи — не трогаем.
+    Не распозналось — исходная строка как есть (хуже не делаем).
+    """
+    raw = " ".join((title or "").split())
+    if not raw:
+        return ""
+    words = raw.split(" ")
+    if words[0].startswith("#") and all(w.startswith("#") for w in words):
+        tags = [w.lstrip("#").strip(_TAG_PUNCT) for w in words]
+        specific = [t for t in tags if t.lower() not in _GENERIC_TAGS]
+        return (specific[0] if specific else (tags[0] if tags and tags[0] else raw))
+    while len(words) > 1 and words[-1].startswith("#"):
+        words.pop()
+    while len(words) > 1 and words[0].startswith("#"):
+        words.pop(0)
+    t = " ".join(words)
+    prev = None
+    while prev != t:
+        prev = t
+        t = _LEAD_NOISE_RE.sub("", t)
+        t = _TAIL_NOISE_RE.sub("", t)
+        t = " ".join(t.split())
+    return t or raw
+
+
 def dedup_hash(v: Vacancy) -> str:
     """Отпечаток СОДЕРЖИМОГО вакансии — дедуп между источниками.
 

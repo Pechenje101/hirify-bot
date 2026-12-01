@@ -28,7 +28,7 @@ import html as html_mod
 import zlib
 
 from .cards import _clean_label, _contact_name, _extra_contacts, _facts_rows, _footer_line, _teaser
-from .parsing import Vacancy
+from .parsing import Vacancy, clean_title
 
 # Ограничения Bot API (с запасом)
 MAX_RAW_BYTES = 32_768
@@ -39,36 +39,43 @@ CAPTION_MAX_CHARS = 1024
 BUBBLE_DESCRIPTION_LIMIT = 280
 
 # Мини-CSS карточки. Палитра — из темы чата, глубина — настоящими тенями.
+# Ритм (правка 27.11): чуть больше воздуха между секциями, скругления 11–13px
+# (ближе к iOS), тени мягче и «легче», описание — line-height 1.45. Навыки —
+# плоские чипы без теней (в лимит 16 «тяжёлых» элементов не считают).
 _BUBBLE_CSS = (
     "<style>"
-    ".jc{font-family:system-ui,sans-serif}"
+    ".jc{font-family:system-ui,sans-serif;line-height:1.38}"
     ".jc .hd{color:var(--tg-theme-hint-color);font-size:.85em;font-weight:600}"
-    ".jc h3{margin:.12em 0 .3em;font-size:1.24em;letter-spacing:-.01em}"
+    ".jc h3{margin:.15em 0 .35em;font-size:1.24em;letter-spacing:-.01em}"
     ".jc .sal{display:inline-block;background:var(--tg-theme-secondary-bg-color);"
     "color:var(--tg-theme-accent-text-color);font-weight:700;font-size:.95em;"
-    "border-radius:9px;padding:3px 10px;margin:1px 0 7px;"
-    "box-shadow:0 1px 3px rgba(0,0,0,.09),0 4px 12px rgba(0,0,0,.07)}"
-    ".jc .fx{background:var(--tg-theme-secondary-bg-color);border-radius:10px;"
-    "padding:2px 11px;margin:4px 0 2px;"
-    "box-shadow:0 1px 3px rgba(0,0,0,.08),0 4px 12px rgba(0,0,0,.06)}"
-    ".jc .r{display:flex;justify-content:space-between;gap:12px;padding:4px 0;"
+    "border-radius:11px;padding:3px 11px;margin:1px 0 9px;"
+    "box-shadow:0 1px 2px rgba(0,0,0,.06),0 6px 16px rgba(0,0,0,.07)}"
+    ".jc .fx{background:var(--tg-theme-secondary-bg-color);border-radius:13px;"
+    "padding:3px 12px;margin:6px 0 4px;"
+    "box-shadow:0 1px 2px rgba(0,0,0,.06),0 6px 16px rgba(0,0,0,.06)}"
+    ".jc .r{display:flex;justify-content:space-between;gap:12px;padding:5px 0;"
     "border-bottom:1px solid var(--tg-theme-section-separator-color);font-size:.92em}"
     ".jc .r:last-child{border-bottom:none}"
     ".jc .r span{color:var(--tg-theme-hint-color)}"
     ".jc .r b{text-align:right}"
-    ".jc .ds{margin:8px 0 2px;font-size:.95em;white-space:pre-line;overflow-wrap:anywhere;"
-    "color:var(--tg-theme-text-color)}"
+    ".jc .ch{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 2px}"
+    ".jc .ch span{display:inline-block;background:var(--tg-theme-secondary-bg-color);"
+    "color:var(--tg-theme-accent-text-color);font-size:.84em;font-weight:600;"
+    "line-height:1.5;border-radius:999px;padding:1px 9px}"
+    ".jc .ds{margin:9px 0 2px;font-size:.95em;line-height:1.45;white-space:pre-line;"
+    "overflow-wrap:anywhere;color:var(--tg-theme-text-color)}"
     ".jc .pn{background:var(--tg-theme-secondary-bg-color);"
-    "border-left:3px solid var(--tg-theme-link-color);border-radius:6px 10px 10px 6px;"
-    "padding:7px 11px;margin:9px 0 2px;"
-    "box-shadow:0 1px 3px rgba(0,0,0,.08),0 4px 12px rgba(0,0,0,.06)}"
+    "border-left:3px solid var(--tg-theme-link-color);border-radius:6px 13px 13px 6px;"
+    "padding:8px 12px;margin:11px 0 2px;"
+    "box-shadow:0 1px 2px rgba(0,0,0,.06),0 6px 16px rgba(0,0,0,.06)}"
     ".jc .pn .t{font-size:.87em;color:var(--tg-theme-hint-color)}"
     ".jc .pn .v{font-weight:700;user-select:text;-webkit-user-select:text}"
     ".jc .ex{margin-top:6px;font-size:.84em;color:var(--tg-theme-hint-color);"
     "user-select:text;-webkit-user-select:text;overflow-wrap:anywhere}"
-    ".jc .bs{display:flex;gap:8px;margin:11px 0 2px}"
+    ".jc .bs{display:flex;gap:8px;margin:13px 0 2px}"
     ".jc .bs .cta{flex:1 1 0}"
-    ".jc .ft{margin-top:9px;font-size:.78em;color:var(--tg-theme-hint-color)}"
+    ".jc .ft{margin-top:10px;font-size:.78em;color:var(--tg-theme-hint-color)}"
     "</style>"
 )
 
@@ -146,8 +153,9 @@ def _widget_size(html: str) -> tuple[int, int]:
 def render_bubble_html(v: Vacancy, limit: int = BUBBLE_DESCRIPTION_LIMIT) -> str:
     """HTML для sendWidget(html=…): пузырь с настоящими тенями и панелями.
 
-    Слои: подзаголовок (компания · раздел) → заголовок → чип зарплаты →
-    панель фактов → описание-тизер → панель рекрутера → кнопки-действия →
+    Слои: подзаголовок (компания · раздел) → заголовок (очищенный clean_title) →
+    чип зарплаты → панель фактов (занятость и грейд — отдельными строками) →
+    чипы навыков → описание-тизер → панель рекрутера → кнопки-действия →
     футер «опубликовано …» (без даты — без футера). Гарантированно влезает
     в лимиты Bot API (32 КБ / 4096 байт zlib-9): при переполнении ужимаем
     описание.
@@ -157,17 +165,25 @@ def render_bubble_html(v: Vacancy, limit: int = BUBBLE_DESCRIPTION_LIMIT) -> str
     head = _head_line(v)
     if head:
         parts.append(f'<div class="hd">{head}</div>')
-    parts.append(f"<h3>{_esc(v.title or 'Вакансия')}</h3>")
+    parts.append(f"<h3>{_esc(clean_title(v.title) or 'Вакансия')}</h3>")
 
     if v.salary:
         parts.append(f'<div class="sal">{_esc(v.salary)}</div>')
 
-    rows = _facts_rows(v)
+    # факты без строки «Навыки» — навыки уходят чипами отдельным блоком ниже
+    rows = _facts_rows(v, include_skills=False)
     if rows:
         tr = "".join(
             f'<div class="r"><span>{lbl}</span><b>{val}</b></div>' for lbl, val in rows
         )
         parts.append(f'<div class="fx">{tr}</div>')
+
+    # навыки — чипами (правка 27.11): каждый навык отдельной «таблеткой»,
+    # сканируется мгновенно; до 5, остальные живут в полном описании
+    skills = [s for s in (v.skills or []) if (s or "").strip()][:5]
+    if skills:
+        chips = "".join(f"<span>{_esc(s)}</span>" for s in skills)
+        parts.append(f'<div class="ch">{chips}</div>')
 
     desc = (v.description or "").strip()
     if desc and limit > 0:
@@ -211,7 +227,7 @@ def render_bubble_caption(v: Vacancy) -> str:
     зарплата. Видно в списке чатов, в уведомлениях и в клиентах без
     поддержки виджетов — поэтому всегда что-то осмысленное (и без упоминаний
     источника вакансий — карточка самодостаточна)."""
-    bits = [b.strip() for b in (v.title, v.company, v.salary) if b and b.strip()]
+    bits = [b.strip() for b in (clean_title(v.title), v.company, v.salary) if b and b.strip()]
     if not bits:
         bits = ["Вакансия"]
     out = " · ".join(bits)

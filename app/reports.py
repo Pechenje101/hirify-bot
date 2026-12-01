@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .moderation import moderation_target
+from .parsing import clean_title
 
 E = html_mod.escape
 log = logging.getLogger("hirify.reports")
@@ -87,7 +88,7 @@ def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime) -
     items = rows[:DIGEST_ITEMS_MAX]
     lines = []
     for i, r in enumerate(items, start=1):
-        title = E(str(r.get("title") or "вакансия").strip() or "вакансия")
+        title = E(clean_title(str(r.get("title") or "")) or "вакансия")
         meta = " · ".join(x for x in (
             str(r.get("company") or "").strip(),
             str(r.get("salary") or "").strip(),

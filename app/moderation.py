@@ -36,7 +36,7 @@ import logging
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .cards import render_classic_html
-from .parsing import vacancy_from_payload, vacancy_to_payload
+from .parsing import clean_title, vacancy_from_payload, vacancy_to_payload
 
 # Services НЕ импортируем на уровне модуля: services.py тянет monitor.py,
 # а monitor.py импортирует нас (цикл). Аннотация строкой под from __future__.
@@ -138,7 +138,7 @@ async def queue_for_moderation(
     db.save_moderation(job_id, vacancy_to_payload(v))
     try:
         await sender.send_text(
-            cfg.admin_chat_id, panel_text(v.title, v.company, v.salary),
+            cfg.admin_chat_id, panel_text(clean_title(v.title), v.company, v.salary),
             markup=panel_keyboard(job_id),
         )
     except Exception as e:  # noqa: BLE001 — панель не критична: /pending достанет

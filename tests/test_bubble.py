@@ -32,9 +32,13 @@ def test_bubble_structure():
     assert "<h3>Senior Solidity Engineer (Demo)</h3>" in html
     # чип зарплаты
     assert '<div class="sal">4 500 – 6 500 USD/мес</div>' in html
-    # панель фактов
+    # панель фактов: занятость и грейд — отдельными строками (правка 27.11)
     assert '<span>Формат</span><b>Global Remote</b>' in html
-    assert '<span>Навыки</span><b>solidity' in html
+    assert '<span>Занятость</span><b>Full-time</b>' in html
+    assert '<span>Грейд</span><b>Senior</b>' in html
+    # навыки — чипами отдельным блоком, а не строкой фактов (правка 27.11)
+    assert '<div class="ch"><span>solidity</span><span>evm</span>' in html
+    assert '<span>Навыки</span>' not in html
     # панель рекрутера + доп. контакты выделяемым текстом (без ссылок t.me)
     assert "👤 Рекрутер" in html and "@demo_recruiter" in html
     assert "Ещё в Telegram: @chaindemo_hr" in html
