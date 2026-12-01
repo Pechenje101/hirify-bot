@@ -75,6 +75,7 @@ class FakeClient:
         self.job_fetches = 0
         self.contacts_fetches = 0
         self.landing_fetches = 0
+        self.has_cookie = True   # префетч контактов работает только с cookie
         self.landing_html: dict[str, str] = {}   # slug → HTML публичной страницы
 
     async def fetch_feed_api(self, feed, page: int = 1) -> list:
@@ -1321,8 +1322,10 @@ def test_channel_recipient_feed_selection():
 
 # ============================================================ КНОПОЧНЫЙ РЕЖИМ
 # CONTACTS_MODE=button (дефолт с 12.11.2026): карточка уходит СРАЗУ из анонимных
-# данных, контакты — по нажатию кнопки (1 auth-запрос от человека). Пачек
-# авто-просмотров нет — флагу automation_detected нечего ловить.
+# данных, контакт — одним auth-запросом. С 01.12.2026 запрос делает сам бот
+# ПЕРЕД доставкой (CONTACTS_PREFETCH): вышел контакт → карточка сразу с
+# «Написать рекрутеру», как у ТГ-каналов; не вышел (флаг/квота/нет cookie/
+# пусто/сбой) — карточка с кнопкой «Показать контакты», запрос по нажатию.
 
 def _make_button_monitor(landing_html: dict[str, str] | None = None,
                          feed_items: list | None = None) -> tuple[Monitor, FakeClient, FakeSender, Database]:
@@ -1346,17 +1349,102 @@ def _make_button_monitor(landing_html: dict[str, str] | None = None,
     return mon, client, sender, db
 
 
-def test_button_mode_delivers_without_any_auth_request():
-    """Кнопочный режим: контакта на публичной странице нет → карточка всё
-    равно уходит СРАЗУ (контакты — кнопкой), НОЛЬ запросов от имени аккаунта."""
+def test_prefetch_delivers_recruiter_button():
+    """Префетч контактов (CONTACTS_PREFETCH, дефолт с 01.12): контакта на
+    публичной странице нет → бот САМ делает один auth-запрос контактов
+    (тот же, что делает кнопка) — и карточка уходит сразу с «Написать
+    рекрутеру», как у вакансий из ТГ-каналов. Данные вакансии (auth-view)
+    при этом не запрашиваются — только contacts-эндпоинт."""
     mon, client, sender, db = _make_button_monitor()   # landing_html пуст — контакта нет
     stats = asyncio.run(mon.poll_once(source="test"))
-    assert stats["sent"] == 1 and stats["button"] == 1
+    assert stats["sent"] == 1 and stats["prefetch"] == 1 and stats["button"] == 0
+    assert client.job_fetches == 0                # данные вакансии не открывали
+    assert client.contacts_fetches == 1           # ровно один запрос контактов
+    assert client.landing_fetches == 1
+    v = sender.vacancies[0]
+    assert v.contacts_by_button is False
+    assert v.has_direct_contact
+    assert v.primary_contact.value == "acme_crypto_hr"
+    assert v.primary_contact.url == "https://t.me/acme_crypto_hr"
+    # контакты и в БД — дайджесты/модерация покажут «Написать рекрутеру»
+    job = db.get_job(101)
+    assert "acme_crypto_hr" in str(job["tg_contacts"])
+    assert db.job_status(101) == "sent"
+    db.close()
+
+
+def test_prefetch_off_keeps_button_card():
+    """CONTACTS_PREFETCH=0 — прежнее поведение: карточка уходит сразу из
+    анонимных данных, НОЛЬ запросов от имени аккаунта, контакт — по кнопке."""
+    mon, client, sender, db = _make_button_monitor()   # landing_html пуст — контакта нет
+    mon.cfg.contacts_prefetch = False
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1 and stats["prefetch"] == 0
     assert client.job_fetches == 0 and client.contacts_fetches == 0
     assert client.landing_fetches == 1
     v = sender.vacancies[0]
     assert v.contacts_by_button is True
     assert db.job_status(101) == "sent"
+    db.close()
+
+
+def test_prefetch_empty_contacts_falls_back_to_button():
+    """Сайт контактов не отдал (пусто) → карточка с кнопкой «Показать
+    контакты», контакт человек получит по нажатию — ничего не потеряно."""
+    mon, client, sender, db = _make_button_monitor(
+        feed_items=[{"id": 103, "slug": "103-no-contact-role", "source": "telegram"}],
+    )
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1 and stats["prefetch"] == 0
+    assert client.contacts_fetches == 1           # запрос был, но контактов нет
+    v = sender.vacancies[0]
+    assert v.contacts_by_button is True and not v.has_direct_contact
+    db.close()
+
+
+def test_prefetch_automation_flag_falls_back_to_button_and_pauses():
+    """Запрос контактов поймал флаг automation_detected → эскалирующая пауза
+    ставится (как у кнопки), а ВАКАНСИЯ НЕ ТЕРЯЕТСЯ: карточка уходит с
+    кнопкой — доставка в кнопочном режиме от флага не останавливается."""
+    mon, client, sender, db = _make_button_monitor()
+    from app.hirify import HirifyAutomationError
+
+    async def flagged(slug: str) -> dict:
+        client.contacts_fetches += 1   # подмена метода — счётчик ведём сами
+        raise HirifyAutomationError("automation detected")
+    client.fetch_contacts = flagged
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1 and stats["prefetch"] == 0
+    assert mon.automation_left_sec > 0            # пауза флага поставлена
+    assert client.contacts_fetches == 1
+    v = sender.vacancies[0]
+    assert v.contacts_by_button is True
+    assert db.job_status(101) == "sent"
+    db.close()
+
+
+def test_prefetch_quota_block_falls_back_to_button():
+    """Часовая квота аккаунта исчерпана → запрос контактов не делается вовсе,
+    карточка уходит с кнопкой (как раньше, ничего не потеряно)."""
+    mon, client, sender, db = _make_button_monitor()
+    mon.cfg.auth_views_hour_max = 3
+    mon._auth_hour_ts = [time.time() - 10] * 3    # лимит уже выбран
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1 and stats["prefetch"] == 0
+    assert client.contacts_fetches == 0
+    assert sender.vacancies[0].contacts_by_button is True
+    db.close()
+
+
+def test_prefetch_no_cookie_falls_back_to_button():
+    """Cookie не задан → auth-запрос невозможен, карточка сразу с кнопкой
+    (кнопка тоже честно ответит «noauth» — как раньше)."""
+    mon, client, sender, db = _make_button_monitor()
+    client.has_cookie = False
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1 and stats["prefetch"] == 0
+    assert client.contacts_fetches == 0
+    assert sender.vacancies[0].contacts_by_button is True
     db.close()
 
 
@@ -1380,7 +1468,8 @@ def test_button_mode_public_contact_still_delivers_inline():
 def test_button_mode_delivers_during_automation_pause():
     """Флаг не останавливает доставку: карточки с кнопкой уходят и на паузе —
     бэклог не копится, вакансии не теряются (208 skipped_stale за один день
-    было причиной паузы в авто-режиме)."""
+    было причиной паузы в авто-режиме). Префетч контактов на паузе молчит:
+    auth-запросы закрыты, контакт — по нажатию кнопки."""
     mon, client, sender, db = _make_button_monitor()
     mon._automation_until = time.time() + 3600
     mon._automation_last_flag = time.time()
@@ -1393,8 +1482,10 @@ def test_button_mode_delivers_during_automation_pause():
 
 def test_button_mode_fallback_card_from_feed_item_when_landing_fails():
     """Лендинг не отдался/не разобрался → карточка строится из полей фида
-    (короче, но данные достоверны) — тоже без единого запроса аккаунта."""
+    (короче, но данные достоверны). Префетч выключен: этот тест — про фолбэк
+    карточки, не про контакты."""
     mon, client, sender, db = _make_button_monitor()
+    mon.cfg.contacts_prefetch = False
     async def boom(url: str) -> str:
         raise RuntimeError("сеть отдалась 500")
     client.fetch_job = boom                       # лендинг сломан

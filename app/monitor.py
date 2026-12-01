@@ -16,7 +16,7 @@ from .hirify import (
     HirifyNotFound, HirifyRestrictedError,
 )
 from .parsing import (
-    CRYPTO_RE, INDUSTRY_RE, NON_REMOTE_RE, dedup_hash,
+    CRYPTO_RE, INDUSTRY_RE, NON_REMOTE_RE, _api_contacts, dedup_hash,
     parse_job_page, vacancy_from_api, vacancy_from_feed_item,
 )
 from .reports import maybe_scheduled
@@ -299,7 +299,8 @@ class Monitor:
         return {
             "total": 0, "sent": 0, "skipped": 0, "filtered": 0, "failed": 0,
             "stale": 0, "fetch_failed": 0, "send_failed": 0, "no_audience": 0,
-            "anon": 0, "button": 0, "cookie_warn": False, "automation_pause": False,
+            "anon": 0, "button": 0, "prefetch": 0, "cookie_warn": False,
+            "automation_pause": False,
             "quota_deferred": 0, "duplicates": 0,
         }
 
@@ -645,9 +646,14 @@ class Monitor:
         self, job_id: int, url: str, feed, item: dict, v,
         recipients: list[dict], stats: dict,
     ) -> None:
-        """Кнопочный режим: карточка подписчику сейчас — из анонимных данных
-        (лендинг, а если не отдался — из полей фида), контакт по кнопке
-        «Показать контакты» (ноль запросов аккаунта).
+        """Кнопочный режим (CONTACTS_MODE=button): карточка подписчику сейчас —
+        из анонимных данных (лендинг, а если не отдался — из полей фида).
+
+        Если CONTACTS_PREFETCH включён, перед доставкой делаем ОДИН auth-запрос
+        контактов (тот же, что делает кнопка «Показать контакты», только бот
+        сам и раньше): вышел контакт → карточка уходит сразу с «Написать
+        рекрутеру», как у вакансий из ТГ-каналов. Не вышел — карточка с
+        кнопкой «Показать контакты», контакт по нажатию человека.
         """
         if v is None:
             # лендинг не отдался/не разобрался → карточка из полей
@@ -666,12 +672,79 @@ class Monitor:
             )
             stats["anon"] += 1
             log.info("job %d: контакт виден анонимно — доставлено без запросов аккаунта", job_id)
+        elif await self._prefetch_contacts(job_id, url, v, stats):
+            # контакт достали самим: карточка уходит как у ТГ-каналов —
+            # с «Написать рекрутеру» (контакты уже в v.contacts, и в БД)
+            self.db.update_job_parsed(
+                job_id, title=v.title, company=v.company, salary=v.salary,
+                tg_contacts=self._tg_contacts_json(v),
+            )
+            log.info("job %d: контакты достали запросом при доставке — карточка с «Написать рекрутеру»", job_id)
         else:
             v.contacts_by_button = True
             self.db.update_job_parsed(job_id, title=v.title, company=v.company, salary=v.salary)
             stats["button"] += 1
             log.info("job %d: карточка доставлена — контакты по кнопке (ноль запросов аккаунта)", job_id)
         await self._deliver_vacancy(job_id, v, recipients, stats)
+
+    async def _prefetch_contacts(self, job_id: int, url: str, v, stats: dict) -> bool:
+        """ОДИН auth-запрос контактов ПЕРЕД доставкой (CONTACTS_PREFETCH) —
+        тот же, что делает кнопка «Показать контакты», только бот сам,
+        без нажатия человека (решение владельца 01.12: владелец проверил —
+        контакты по кнопке открываются, флага нет).
+
+        Лимиты и темп ровно те же, что у кнопки: на паузе флага auth-запросы
+        закрыты, квоты аккаунта действуют, клиент сам выдерживает
+        «человеческий» разрыв (CONTACTS_GAP_SEC) между запросами.
+
+        True — контакт достали и прикрепили к вакансии (карточка уйдёт с
+        «Написать рекрутеру»); False — не вышло (пауза флага / квота / нет
+        cookie / сайт не отдал / сбой) → карточка с кнопкой, ничего не
+        теряем (кнопка попытается ещё раз по нажатию).
+        """
+        if not self.cfg.contacts_prefetch:
+            return False
+        left = self.automation_left_sec
+        if left > 0:
+            log.debug("job %d: префетч контактов пропущен — флаг автоматизации ещё ≈%.0f мин",
+                      job_id, left / 60)
+            return False
+        block = self._auth_quota_block()
+        if block:
+            log.debug("job %d: префетч контактов пропущен (%s)", job_id, block)
+            return False
+        if not getattr(self.client, "has_cookie", False):
+            log.debug("job %d: префетч контактов пропущен — cookie не задан", job_id)
+            return False
+        # полный слаг в URL вакансии (fetch_contacts ждёт <id>-<slug>) —
+        # как это делает кнопка «Показать контакты»
+        full_slug = url.rstrip("/").rsplit("/", 1)[-1] or v.slug or ""
+        if not full_slug:
+            return False
+        try:
+            contacts_data = await self.client.fetch_contacts(full_slug)
+        except HirifyAutomationError as e:
+            minutes = self.register_automation_hit(e, [])
+            log.warning("job %d: префетч контактов поймал флаг — пауза %d мин, дальше карточки с кнопкой",
+                        job_id, minutes)
+            return False
+        except HirifyRestrictedError:
+            log.info("job %d: контакты недоступны (403) — карточка с кнопкой", job_id)
+            return False
+        except Exception as e:  # noqa: BLE001 — сеть/таймаут/5xx
+            log.warning("job %d: префетч контактов не удался (%s) — карточка с кнопкой", job_id, e)
+            return False
+        self._auth_view_spent()
+        contacts = _api_contacts(contacts_data or {})
+        if not contacts:
+            log.info("job %d: сайт контактов не отдал — карточка с кнопкой", job_id)
+            return False
+        v.contacts = contacts
+        # полный просмотр прошёл — флага нет; сброс эскалации по правилам
+        # памяти 48 ч (без объявлений: доставка не останавливалась)
+        self._automation_healed([], announce=False)
+        stats["prefetch"] += 1
+        return True
 
     async def _process_auth_job(
         self, job_id: int, full_slug: str, url: str, feed,
