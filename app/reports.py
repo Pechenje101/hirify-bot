@@ -1,17 +1,23 @@
 """Регулярные отчёты конвейера канала: дайджест дня и неделя владельцу.
 
-1) ВЕЧЕРНИЙ ДАЙДЖЕСТ (по умолчанию 21:00 МСК, CHAN_DIGEST_HOUR): с 15.11 —
-   ТОЛЬКО ПРОЕКТ в личку владельца с кнопками «✅ Опубликовать в канал» /
-   «❌ Не надо»: бот не постит в канал НИЧЕГО без апрува владельца (его
-   правило), сводка не исключение. Карточка проекта = будущий пост (тот же
+1) ВЕЧЕРНИЙ ДАЙДЖЕСТ (20:00 МСК, CHAN_DIGEST_HOUR, правка 02.12 — было
+   21:00): ТОЛЬКО ПРОЕКТ в личку владельца с кнопками «✅ Опубликовать в
+   канал» / «❌ Не надо»: бот не постит в канал НИЧЕГО без апрува владельца
+   (его правило), сводка не исключение. Карточка проекта = будущий пост (тот же
    HTML хранится в БД — кнопка переживает рестарты ранов), публикация —
-   только по нажатию (resolve_digest). Пустых сводок («за день не было
-   вакансий») больше нет вовсе.
-   Состав — строго КАЛЕНДАРНЫЙ ДЕНЬ по МСК (00:00 → момент сводки): в
-   «Вакансии дня — 27 ноября» попадают только посты, вышедшие 27 ноября
-   (правка 27.11 — раньше окно шло «от последнего нажатия кнопки», и
-   необработанный проект тащил в сводку посты прошлых дней). Хвост
-   «Всего за день: N» убран по просьбе владельца 27.11.
+   только по нажатию (resolve_digest).
+   Состав — ПОЛНЫЙ календарный день по МСК [00:00, следующие 00:00): в
+   «Вакансии дня — 2 декабря» попадают ВСЕ посты, вышедшие 2 декабря — без
+   молчаливой обрезки (раньше SQL LIMIT выкидывал самые свежие; при 12
+   постах за день дайджест терял 2 последних). Сверх листинга — честный
+   хвост «…и ещё N». Кнопка «Опубликовать» собирает состав ЗАНОВО по
+   нажатию: посты, вышедшие в канал позже 20:00 тем же вечером, тоже
+   войдут в пост (превью в личке могло их ещё не видеть).
+   Пустых сводок («за день не было вакансий») нет вовсе.
+   ПРИЧИНА ПРАВКИ (01.12): дайджест пришёл «1 вакансия», хотя в канал за
+   день вышло 8 — замещение ранов потеряло БД (7 постов выпали из базы);
+   лечение — в workflow (сайдкар-коммиты каждые 10 мин + свежая БД при
+   старте рана), здесь — полнота и честность самого дайджеста.
 2) НЕДЕЛЬНАЯ АНАЛИТИКА ВЛАДЕЛЬЦУ (воскресенье 20:00 МСК, WEEK_REPORT_HOUR=0
    — выключить): посты за неделю и состояние конвейера (очередь/закрытые/
    отклонённые). Компасс содержания. Приходит ТОЛЬКО владельцу в личку.
@@ -38,8 +44,10 @@ from .parsing import clean_title
 E = html_mod.escape
 log = logging.getLogger("hirify.reports")
 
-# Сколько вакансий влезает в вечерний дайджест (одним постом, читается сверху)
-DIGEST_ITEMS_MAX = 10
+# Сколько вакансий влезает в вечерний дайджест одним постом (читается сверху).
+# Сверх этого — честный хвост «…и ещё N» (правка 02.12: раньше SQL LIMIT
+# молча выкидывал СВЕЖИЕ посты дня — при 12 постах дайджест терял 2 последних).
+DIGEST_ITEMS_MAX = 20
 
 _MSK = timezone(timedelta(hours=3))
 
@@ -62,27 +70,45 @@ def channel_post_link(link_base: str, msg_id: int) -> str:
     return f"{link_base.rstrip('/')}/{int(msg_id)}"
 
 
-def _day_start_utc_iso(now_msk: datetime) -> str:
-    """Начало текущих суток по МСК как UTC ISO — окно вечернего дайджеста.
+def _day_bounds_utc_iso(day_iso: str) -> tuple[str, str]:
+    """Границы ПОЛНЫХ календарных суток по МСК в UTC ISO: [00:00, след. 00:00).
 
-    now_msk — «московские часы» (из _msk_now; tzinfo может быть любым —
-    берём только показания). Возвращаемая строка сравнивается с posted_at
-    (UTC ISO того же формата) лексикографически корректно.
+    Правка 02.12: окно дайджеста — весь день до конца (не до момента сводки):
+    посты, вышедшие в канал позже 20:00 тем же вечером, догоняются
+    пересборкой состава по нажатию «Опубликовать» (resolve_digest).
+    Верхняя граница полуоткрыта: посты следующих суток в этот день не попадают.
     """
-    naive = now_msk.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-    return naive.replace(tzinfo=_MSK).astimezone(timezone.utc).isoformat(timespec="seconds")
+    start = datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=_MSK)
+    return (
+        start.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        (start + timedelta(days=1)).astimezone(timezone.utc).isoformat(timespec="seconds"),
+    )
 
 
-def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime) -> str:
+def build_day_digest(db, day_iso: str) -> tuple[list[dict], int]:
+    """Активные посты календарного дня МСК: (первые DIGEST_ITEMS_MAX, всего).
+
+    Выборка — БЕЗ лимита (db.posted_between): обрезка только на показ,
+    с честным хвостом «…и ещё N» — ни один пост дня не теряется молча.
+    """
+    since, until = _day_bounds_utc_iso(day_iso)
+    rows = db.posted_between(since, until)
+    return rows[:DIGEST_ITEMS_MAX], len(rows)
+
+
+def render_channel_digest(rows: list[dict], link_base: str, day_msk: datetime,
+                         total: int | None = None) -> str:
     """Карточка вечернего дайджеста канала: заголовок-ссылка на каждый пост.
-
-    rows — db.posted_since(): {job_id, title, company, salary, chan_msg_id}
-    (уже с LIMIT — показываем не больше DIGEST_ITEMS_MAX). Порядок старые→новые
-    (как читается канал за день). Ссылки на посты работают и в публичном канале
-    (t.me/<имя>/<id>), и в приватном (t.me/c/<внутренний id>/<id> —
+    rows — активные посты дня (уже с обрезкой до DIGEST_ITEMS_MAX); total —
+    сколько их всего за день (None → len(rows)). Если total больше листинга —
+    честный хвост «…и ещё N», без молчаливой потери. Порядок старые→новые
+    (как читается канал за день). Ссылки на посты работают и в публичном
+    канале (t.me/<имя>/<id>), и в приватном (t.me/c/<внутренний id>/<id> —
     открывается у подписчиков).
     """
-    head = f"📋 <b>Вакансии дня</b> — {_date_ru(now_msk)}\n"
+    if total is None:
+        total = len(rows)
+    head = f"📋 <b>Вакансии дня</b> — {_date_ru(day_msk)}\n"
     if not rows:
         return head + "\nСегодня новых вакансий не было — загляните завтра."
     items = rows[:DIGEST_ITEMS_MAX]
@@ -97,6 +123,8 @@ def render_channel_digest(rows: list[dict], link_base: str, now_msk: datetime) -
         if meta:
             line += f" — <i>{E(meta)}</i>"
         lines.append(line)
+    if total > len(items):
+        lines.append(f"…и ещё {total - len(items)} — все посты в канале")
     return head + "\n" + "\n".join(lines)
 
 
@@ -165,6 +193,12 @@ async def resolve_digest(action: str, day: str, services) -> str:
     'nochan'   — канал не задан (/setchannel);
     'fail'     — Telegram не принял пост (бот не админ? сеть?) — панель
                  остаётся, можно нажать снова.
+
+    Правка 02.12: «Опубликовать» собирает состав ЗАНОВО из БД — в пост
+    попадают и вакансии, опубликованные в канал ПОСЛЕ ухода проекта тем же
+    вечером (в 20:00 превью их ещё не видело). День тот же (draft_day):
+    посты следующих суток в этот дайджест не попадают. День пуст — уходит
+    сохранённый проект, как в превью.
     """
     db, cfg = services.db, services.cfg
     draft = db.get_setting("chandigest_draft", "")
@@ -179,8 +213,19 @@ async def resolve_digest(action: str, day: str, services) -> str:
     target = moderation_target(cfg, db)
     if not target:
         return "nochan"
+    shown, total = build_day_digest(db, draft_day)
+    html = draft
+    if total:
+        try:
+            html = render_channel_digest(
+                shown, await _link_base(services.sender.bot, target),
+                datetime.strptime(draft_day, "%Y-%m-%d").replace(tzinfo=_MSK),
+                total=total,
+            )
+        except Exception:  # noqa: BLE001 — пересборка не удалась — уйдёт сохранённый проект
+            html = draft
     try:
-        await services.sender.send_text(target, draft)
+        await services.sender.send_text(target, html)
     except Exception as e:  # noqa: BLE001 — пост не ушёл: панель остаётся для повтора
         log.warning("Публикация дайджеста в канал %s не прошла: %s", target, e)
         return "fail"
@@ -198,39 +243,40 @@ async def maybe_scheduled(cfg, db, sender) -> None:
     msk = _msk_now()
     target = moderation_target(cfg, db)
 
-    # --- вечерний дайджест: ПРОЕКТ владельцу, в канал — только по кнопке
+    # --- вечерний дайджест (20:00 МСК): ПРОЕКТ владельцу, в канал — по кнопке.
+    # Состав — ПОЛНЫЕ сутки: всё, что опубликовано в канал сегодня (даже
+    # позже 20:00 — догонится пересборкой по нажатию «Опубликовать»).
     if target and cfg.chan_digest_hour > 0 and msk.hour >= cfg.chan_digest_hour:
         today = msk.date().isoformat()
         if db.get_setting("chandigest_date", "") != today:
-            # окно — строго текущие сутки по МСК: в сводке «за 27 ноября»
-            # только посты, вышедшие 27 ноября (правка 27.11)
-            since = _day_start_utc_iso(msk)
-            rows = db.posted_since(since, DIGEST_ITEMS_MAX)
-            if not rows:
-                # постить нечего: пустой «сводки дня» в канал не будет вовсе.
+            shown, total = build_day_digest(db, today)
+            if not total:
+                # постить нечего: пустого «сводки дня» в канал не будет вовсе.
                 # Маркер дня НЕ ставим — появится пост, предложим тем же вечером
-                log.debug("Дайджест: постов с %s нет — проект не формирую", since)
+                log.debug("Дайджест: активных постов за %s нет — проект не формирую", today)
             elif not cfg.admin_chat_id:
                 # некому апрувить: в канал молча не постим (правило владельца)
                 log.debug("Дайджест: ADMIN_CHAT_ID не задан — без проекта")
             else:
                 try:
                     html = render_channel_digest(
-                        rows, await _link_base(sender.bot, target), msk)
+                        shown, await _link_base(sender.bot, target), msk, total=total)
                     # проект в БД переживает рестарты ранов: кнопка достанет
                     # его и после замещения, ровно как отправлено в превью
                     db.set_setting("chandigest_draft", html)
                     db.set_setting("chandigest_draft_date", today)
                     proposal = (
                         "🎛 <b>Проект вечернего дайджеста</b> — таким его увидит канал.\n"
-                        "Публикация — только по вашей кнопке.\n\n" + html
+                        "Публикация — только по вашей кнопке. По нажатию соберу\n"
+                        "состав заново: вакансии, опубликованные позже сегодня,\n"
+                        "тоже войдут в пост.\n\n" + html
                     )
                     await sender.send_text(
                         cfg.admin_chat_id, proposal, markup=digest_keyboard(today),
                     )
                     db.set_setting("chandigest_date", today)
-                    log.info("Проект вечернего дайджеста ушёл владельцу: %d позиций "
-                             "(публикация — по кнопке)", len(rows))
+                    log.info("Проект вечернего дайджеста ушёл владельцу: %d из %d позиций "
+                             "(публикация — по кнопке)", len(shown), total)
                 except Exception as e:  # noqa: BLE001 — маркер не двигаем: попробуем в следующий проход
                     log.warning("Проект дайджеста не ушёл: %s", e)
 

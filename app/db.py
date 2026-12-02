@@ -485,6 +485,24 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def posted_between(self, since_iso: str, until_iso: str) -> list[dict]:
+        """Все активные посты канала в календарном окне [since, until).
+
+        БЕЗ лимита на выборку (правка 02.12): дайджесту нужен полный день —
+        раньше молчаливая обрезка SQL LIMIT-ом выкидывала самые свежие посты
+        дня (при 12 постах за день дайджест терял 2 последних). Обрезка
+        только на показ, с честным хвостом «…и ещё N» (reports.py).
+        """
+        with _LOCK:
+            rows = self.conn.execute(
+                "SELECT job_id, title, company, salary, chan_msg_id, posted_at"
+                " FROM jobs WHERE mod_status='posted' AND chan_msg_id>0"
+                " AND posted_at>=? AND posted_at<?"
+                " ORDER BY posted_at ASC, job_id ASC",
+                (since_iso, until_iso),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def posted_count_since(self, since_iso: str) -> int:
         """Сколько постов вышло за окно (posted + closed: удалённые не считаем)."""
         with _LOCK:

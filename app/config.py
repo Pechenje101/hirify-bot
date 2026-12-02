@@ -318,8 +318,11 @@ class Config:
     # перекрывает окружение). 0 = модерация выключена (обычная рассылка).
     post_channel_id: int = field(default_factory=lambda: _get_int("POST_CHANNEL_ID", 0))
     # Час (МСК) вечернего дайджеста канала — сводка постов дня одним
-    # сообщением. 0 = выключить. Маркер даты в БД — раны самозамещаются.
-    chan_digest_hour: int = field(default_factory=lambda: _get_int("CHAN_DIGEST_HOUR", 21))
+    # сообщением. 20:00 — решение владельца 02.12 (было 21:00). Состав —
+    # ПОЛНЫЙ календарный день; посты, опубликованные позже 20:00 тем же
+    # вечером, догоняются пересборкой по нажатию «Опубликовать».
+    # 0 = выключить. Маркер даты в БД — раны самозамещаются.
+    chan_digest_hour: int = field(default_factory=lambda: _get_int("CHAN_DIGEST_HOUR", 20))
     # Час (МСК) воскресной недельной аналитики владельцу (посты/отклики/топ).
     # 0 = только по команде /week.
     week_report_hour: int = field(default_factory=lambda: _get_int("WEEK_REPORT_HOUR", 20))

@@ -60,13 +60,20 @@ def msk(hour=21, weekday=6):
 
 
 def seed_posted(db, n=2):
-    """n опубликованных постов за сутки."""
+    """n опубликованных постов за СУТКИ 8.11.2026 (фикс. день дайджеста из msk()).
+    posted_at бэктэчится в тот же календарный день МСК — дайджест собирает
+    состав по полным суткам, «сейчас»-таймстампы мимо окна (правка 02.12)."""
     for i in range(1, n + 1):
         db.add_job(1000 + i, f"s{i}", f"https://t.me/x/{i}",
                    title=f"Senior Engineer {i}" if i % 2 else "QA Lead",
                    company=f"ChainX {i}", salary="$4–6k")
         db.save_moderation(1000 + i, "{}")
         db.mark_posted(1000 + i, 50 + i)
+    for i in range(1, n + 1):
+        db.conn.execute(
+            "UPDATE jobs SET posted_at=? WHERE job_id=?",
+            (f"2026-11-08T10:00:{i % 60:02d}+00:00", 1000 + i))
+    db.conn.commit()
     return db
 
 
@@ -87,13 +94,15 @@ def test_render_channel_digest_links_and_escaping():
 
 
 def test_render_channel_digest_no_total_tail():
-    """Хвост «Всего за день: N» убран по просьбе владельца 27.11: карточка
-    показывает до 10 позиций и всё — без сводного счётчика в конце."""
-    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 12)
-    rows = db.posted_since("2000-01-01", 10)   # SQL уже обрезал до 10
-    html = render_channel_digest(rows, "https://t.me/x", msk())
-    assert "Всего за день" not in html          # хвоста больше нет
-    assert html.count("<a href=") == 10         # в карточке — первые 10
+    """Хвост «Всего за день: N» убран по просьбе владельца 27.11: сводного
+    счётчика нет. Правка 02.12: сверх 20 позиций — честный хвост «…и ещё N»,
+    а не молчаливая обрезка самых свежих постов дня."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 25)
+    rows = db.posted_since("2000-01-01", 100)   # все 25 постов дня
+    html = render_channel_digest(rows, "https://t.me/x", msk())   # total не задан
+    assert "Всего за день" not in html          # сводного счётчика нет
+    assert html.count("<a href=") == 20         # листинг — 20, не 25
+    assert "…и ещё 5 — все посты в канале" in html   # хвост честный, не молчаливый
     db.close()
 
 
@@ -225,19 +234,24 @@ def _services(db, sender=None):
 
 
 def test_digest_window_is_calendar_day():
-    """Состав дайджеста — календарный день МСК, а не «от последней кнопки»
-    (правка 27.11): необработанный проект больше не тащит в сводку посты
-    прошлых дней — chandigest_since в отборе не участвует вовсе."""
-    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 3)
+    """Состав дайджеста — ПОЛНЫЙ календарный день МСК [00:00, след. 00:00)
+    (правка 27.11 + 02.12): посты прошлых дней не тащатся, посты на границах
+    суток — по правилам границ (полночь включительно, следующие сутки — нет)."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 4)
     db.set_setting("post_channel_id", str(CHANNEL))
     # «окно от кнопки» — древнее: при старой логике сводка вобрала бы всё
     db.set_setting("chandigest_since", "2026-11-01T00:00:00+00:00")
     # пост 1 — позавчерашний (мимо); пост 2 — ровно полночь текущих суток
-    # по МСК (граница окна, должен попасть); пост 3 — «сейчас» (в деле)
+    # по МСК (граница «с», должен попасть); пост 3 — «днём» (в деле);
+    # пост 4 — ровно полночь СЛЕДУЮЩИХ суток МСК (граница «без», мимо)
     db.conn.execute(
         "UPDATE jobs SET posted_at='2026-11-06T10:00:00+00:00' WHERE job_id=1001")
     db.conn.execute(
         "UPDATE jobs SET posted_at='2026-11-07T21:00:00+00:00' WHERE job_id=1002")
+    db.conn.execute(
+        "UPDATE jobs SET posted_at='2026-11-08T12:00:00+00:00' WHERE job_id=1003")
+    db.conn.execute(
+        "UPDATE jobs SET posted_at='2026-11-08T21:00:00+00:00' WHERE job_id=1004")
     db.conn.commit()
     sender = FakeSender()
     import app.reports as R
@@ -249,21 +263,95 @@ def test_digest_window_is_calendar_day():
         draft = db.get_setting("chandigest_draft", "")
         assert "ChainX 1" not in draft  # пост до начала суток МСК — мимо
         assert "ChainX 2" in draft      # 00:00 МСК текущего дня — граница, в деле
-        assert "ChainX 3" in draft      # свежий пост — в деле
+        assert "ChainX 3" in draft      # пост днём — в деле
+        assert "ChainX 4" not in draft  # 00:00 МСК следующих суток — мимо
+    finally:
+        R._msk_now = orig
+    db.close()
+
+
+def test_digest_full_day_no_silent_loss_and_honest_tail():
+    """Причина правки 02.12: 01.12 дайджест «потерял» посты дня. Теперь:
+    (а) выборка — БЕЗ лимита, все посты дня в листинге до 20 — при 12 постах
+    дайджест содержит все 12, а не «старейшие 10» (как было с SQL LIMIT);
+    (б) сверх 20 — честный хвост «…и ещё N», а не молчаливая обрезка."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 12)
+    db.set_setting("post_channel_id", str(CHANNEL))
+    sender = FakeSender()
+    import app.reports as R
+    orig = R._msk_now
+    R._msk_now = lambda: msk()
+    try:
+        asyncio.run(maybe_scheduled(make_cfg(week_hour=0), db, sender))
+        assert len(sender.texts) == 1
+        dg = sender.texts[0]
+        assert dg[1].count("t.me/my_vac_chan/") == 12   # ВСЕ 12 постов дня
+        assert "…и ещё" not in dg[1]                    # до 20 — без хвоста
+        # хвост: досеем до 25 и потребуем пересборку того же дня
+        # (seed с n=25 доводит счётчик до 25: первые 12 уже были — INSERT OR IGNORE)
+        seed_posted(db, 25)   # итого 25 постов тем же днём
+        db.set_setting("chandigest_date", "")          # разрешить новый проект
+        db.set_setting("chandigest_draft", "")
+        db.set_setting("chandigest_draft_date", "")
+        sender2 = FakeSender()
+        asyncio.run(maybe_scheduled(make_cfg(week_hour=0), db, sender2))
+        dg2 = sender2.texts[0]
+        assert dg2[1].count("t.me/my_vac_chan/") == 20  # листинг — 20
+        assert "…и ещё 5 — все посты в канале" in dg2[1]  # хвост честный
+    finally:
+        R._msk_now = orig
+    db.close()
+
+
+def test_digest_press_rebuild_includes_late_posts():
+    """Правка 02.12: «Опубликовать» собирает состав ЗАНОВО из БД — посты,
+    опубликованные в канал ПОСЛЕ ухода проекта тем же вечером, тоже входят
+    (превью в 20:00 их ещё не видело). День тот же: посты следующих суток — нет."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 2)
+    db.set_setting("post_channel_id", str(CHANNEL))
+    sender = FakeSender()
+    import app.reports as R
+    orig = R._msk_now
+    R._msk_now = lambda: msk()
+    try:
+        asyncio.run(maybe_scheduled(make_cfg(week_hour=0), db, sender))
+        assert sender.texts[0][1].count("t.me/my_vac_chan/") == 2  # превью: 2
+        # вечером опубликовали ещё 2 — одну из них уже СЛЕДУЮЩИМИ сутками
+        seed_posted(db, 4)                                         # +2 (итого 4)
+        db.conn.execute(
+            "UPDATE jobs SET posted_at='2026-11-08T21:00:00+00:00' WHERE job_id=1004")
+        db.conn.commit()
+        assert asyncio.run(
+            resolve_digest("ok", "2026-11-08", _services(db, sender))) == "ok"
+        posted = [t for t in sender.texts if t[0] == CHANNEL]
+        assert len(posted) == 1
+        # свежий состав: 3 (1003 вошла, 1004 — уже следующими сутками, мимо)
+        assert posted[0][1].count("t.me/my_vac_chan/") == 3
+        assert "ChainX 3" in posted[0][1]
+        assert "ChainX 4" not in posted[0][1]                 # пост следующих суток — мимо
+        assert "Вакансии дня" in posted[0][1]
+        # проект снят — повторное нажатие ни к чему не приводит
+        assert asyncio.run(
+            resolve_digest("ok", "2026-11-08", _services(db, sender))) == "nodraft"
     finally:
         R._msk_now = orig
     db.close()
 
 
 def test_resolve_digest_approve_posts_to_channel():
-    """«Опубликовать» — проект уходит в канал ровно как в превью, проект снят."""
-    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"))
+    """«Опубликовать» — в канал уходит состав, собранный ЗАНОВО по нажатию
+    (правка 02.12): превью могло не видеть постов, опубликованных позже 20:00
+    тем же вечером. Пустой день — как в превью (сохранённый проект)."""
+    db = seed_posted(Database(Path(tempfile.mkdtemp(prefix="hirify_rep_")) / "t.db"), 2)
     db.set_setting("post_channel_id", str(CHANNEL))
     db.set_setting("chandigest_draft", "сводка")
     db.set_setting("chandigest_draft_date", "2026-11-08")
     sender = FakeSender()
     assert asyncio.run(resolve_digest("ok", "2026-11-08", _services(db, sender))) == "ok"
-    assert sender.texts == [(CHANNEL, "сводка", None)]
+    # в канал ушла ПЕРЕСОБРАННАЯ карточка (буквальное превью «сводка» устарело)
+    assert len(sender.texts) == 1 and sender.texts[0][0] == CHANNEL
+    assert "Вакансии дня" in sender.texts[0][1]
+    assert sender.texts[0][1].count("t.me/my_vac_chan/") == 2
     assert db.get_setting("chandigest_draft", "") == ""   # проект снят
     db.close()
 
@@ -338,10 +426,13 @@ def test_digest_button_guard_and_publish():
     # чужой пользователь — гарда, в канал ничего не уходит
     asyncio.run(on_digest_button(make_cb(999, "dgr:ok:2026-11-08"), sv))
     assert answered[-1][1].get("show_alert") and sender.texts == []
-    # владелец: публикация — спокойный тост, кнопки панели сняты
+    # владелец: публикация — спокойный тост, кнопки панели сняты;
+    # в канал уходит пересобранный состав (правка 02.12), не буквальное превью
     cb = make_cb(ADMIN, "dgr:ok:2026-11-08")
     asyncio.run(on_digest_button(cb, sv))
-    assert sender.texts == [(CHANNEL, "сводка", None)]
+    assert len(sender.texts) == 1 and sender.texts[0][0] == CHANNEL
+    assert "Вакансии дня" in sender.texts[0][1]
+    assert sender.texts[0][1].count("t.me/my_vac_chan/") == 2
     assert not answered[-1][1].get("show_alert")
     assert cb.message.stripped is True
     # мусорный callback — тихо
