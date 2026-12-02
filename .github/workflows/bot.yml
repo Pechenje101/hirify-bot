@@ -139,20 +139,46 @@ jobs:
           BOT_PID=$!
           git config user.name  "hirify-bot"
           git config user.email "actions@users.noreply.github.com"
-          # Сайдкар: каждые 10 минут чекпоинт WAL и коммит БД в main.
-          # Раньше БД коммитилась только в КОНЦЕ рана — замещение теряло до
-          # 5.5 ч состояния (см. шаг «Свежая БД» выше). Теперь окно потери —
-          # не больше одного цикла (~10 мин). Файл .db между чекпоинтами
-          # стабилен (WAL: записи идут в -wal), коммит читает целое.
+          # Сайдкар: каждые 10 минут снапшот БД уходит в main. Два правила
+          # (аудит 02.12, вечером после первого деплоя):
+          # 1) снапшот — ТОЛЬКО через sqlite3 .backup (online-backup API).
+          #    Живой файл в лоб не читаем: checkpoint + git add могли поймать
+          #    страницу в момент записи (auto-checkpoint при переполнении
+          #    WAL) и закоммитить БИТЫЙ файл — следующий ран не стартует.
+          # 2) коммит — git plumbing (hash-object/read-tree/update-index/
+          #    commit-tree), рабочий файл НЕ трогаем. git pull --rebase здесь
+          #    был бы гонкой: при движении main (поздний always-пуш замещённого
+          #    рана) rebase переписал бы data/hirify_bot.db — inode сменился,
+          #    живой бот остался бы на осиротевшем дескрипторе, и записи до
+          #    конца рана молча терялись. Parent нового коммита — свежий
+          #    origin/main: история линейная, конфликтов .db нет вовсе.
+          LAST_BLOB=""
           while kill -0 "$BOT_PID" 2>/dev/null; do
             sleep 600
+            kill -0 "$BOT_PID" 2>/dev/null || break
             [ -f data/hirify_bot.db ] || continue
-            sqlite3 data/hirify_bot.db "PRAGMA wal_checkpoint(TRUNCATE);" || true
-            git add -f data/hirify_bot.db
-            if git diff --cached --quiet; then continue; fi
-            git commit -m "chore(bot): состояние БД [skip ci]" || true
-            git pull --rebase -X theirs --autostash || true
-            git push || echo "⚠️ Пуш БД не прошёл — догонит следующий цикл"
+            rm -f /tmp/hirify_snap.db
+            sqlite3 data/hirify_bot.db ".backup /tmp/hirify_snap.db" \
+              || { echo "⚠️ Снапшот БД не удался — следующий цикл догонит"; continue; }
+            # cookie не должен попадать в репозиторий — вычищаем из КОПИИ
+            # (живая база в ране не трогается: cookie придёт из секрета)
+            sqlite3 /tmp/hirify_snap.db "DELETE FROM settings WHERE key='hirify_cookie';" || true
+            BLOB=$(git hash-object -w /tmp/hirify_snap.db) || continue
+            [ "$BLOB" != "$LAST_BLOB" ] || continue   # состояние не менялось — пустых коммитов нет
+            git fetch origin main || true
+            BASE=$(git rev-parse origin/main 2>/dev/null || git rev-parse HEAD)
+            git read-tree "$BASE^{tree}"
+            git update-index --add --cacheinfo 100644,"$BLOB",data/hirify_bot.db
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -p "$BASE" -m "chore(bot): состояние БД [skip ci]")
+            if git push origin "$NEW":refs/heads/main 2>/dev/null; then
+              git update-ref refs/heads/main "$NEW" 2>/dev/null || true
+              LAST_BLOB="$BLOB"
+              echo "✅ Снапшот БД запушен ($(date -u +%H:%M:%SZ))"
+            else
+              echo "⚠️ Пуш БД отклонён (main ушёл вперёд) — следующий цикл догонит"
+              git read-tree HEAD   # индекс обратно к HEAD: финальный шаг не должен путаться
+            fi
           done
           wait "$BOT_PID"
 
