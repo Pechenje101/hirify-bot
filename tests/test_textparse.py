@@ -134,6 +134,59 @@ def test_markdown_bold_stripped():
     assert v.title == "Senior Rust Developer"
 
 
+# ---------------------------------------------------------------- счётчики каналов (02.12)
+# Посты сетки crypto-каналов начинаются со служебной строки: номер вакансии
+# и хэштеги («2696 #Вакансия #headOfSupport …»), название должности — на
+# СЛЕДУЮЩЕЙ строке. Заголовок из служебной строки после чистки хэштегов
+# превращался в голое число — карточка уходила в канал с «2696» в шапке.
+
+COUNTER_POST = (
+    "2696 #Вакансия #headOfSupport #CustomerSupport #Fintech #Fulltime #Remote #Удаленно \n"
+    "Требуется Head of Support\n"
+    "▪️Обязанности:\n"
+    "▫️Руководить отделом поддержки в проектах компании, управлять командой агентов;\n"
+    "▫️Выстраивать и контролировать работу клиентской поддержки: тикеты, лайв-чат.\n"
+    "▪️Требования:\n"
+    "▫️Опыт управления поддержкой от 1 года, лучше в финансовых платформах.\n"
+    "Контакты: @OnlyG3"
+)
+
+
+def test_counter_line_is_not_a_title():
+    v = parse_vacancy_text(COUNTER_POST)
+    assert v.title == "Требуется Head of Support"   # должность, а не «2696»
+    assert "2696" not in v.title
+    # счётчик не шумит и в описании: теги уезжают чипами навыков, номер не нужен
+    assert "2696" not in v.description
+    assert "#Вакансия" not in v.description
+    # навыки из хэштегов поста — как раньше
+    assert any(s.lower() == "headofsupport" for s in v.skills)
+    assert v.primary_contact and v.primary_contact.value == "OnlyG3"
+
+
+def test_pure_hashtag_first_line_is_not_a_title():
+    v = parse_vacancy_text(
+        "#Резюме #KOL #Marketing #Crypto\n"
+        "Middle Marketing Manager\n"
+        "Опыт 3 года. Писать: @hr_x"
+    )
+    assert v.title == "Middle Marketing Manager"
+
+
+def test_bare_number_first_line_is_not_a_title():
+    v = parse_vacancy_text("3141\nSales Manager\nУдалённо. Контакты: @hr_y")
+    assert v.title == "Sales Manager"
+
+
+def test_real_number_titles_not_confused_with_counters():
+    # настоящее название должности с цифрами — не служебный счётчик
+    v = parse_vacancy_text(
+        "2D Artist / Spine Artist (Online Casino)\nОпыт от 1 года. Писать: @hr_z")
+    assert v.title == "2D Artist / Spine Artist (Online Casino)"
+    v2 = parse_vacancy_text("2027 FP&A Intern (Crypto)\nСтажировка. Писать: @hr_q")
+    assert v2.title == "2027 FP&A Intern (Crypto)"
+
+
 # ---------------------------------------------------------------- рендеры
 
 def test_parsed_vacancy_renders_all_modes():

@@ -628,9 +628,33 @@ _TAG_PUNCT = ".,!?:;*_~"
 # хэштеги-«обобщения»: когда заголовок целиком из тегов — пропускаем
 _GENERIC_TAGS = frozenset((
     "вакансия", "вакансії", "работа", "требуется", "ищем", "hiring", "job", "jobs",
-    "remote", "удаленка", "удалёнка", "career", "careers", "срочно", "urgent",
-    "urgently", "hot", "open", "opening",
+    "remote", "удаленка", "удалёнка", "удаленно", "удалённо", "career", "careers",
+    "срочно", "urgent", "urgently", "hot", "open", "opening", "fulltime",
+    "full_time", "parttime", "part_time", "резюме", "cv",
 ))
+# служебный счётчик канала-источника в начале заголовка: «2696 #Вакансия …»
+_COUNTER_HEAD_RE = re.compile(r"^\d+[\s.,:№|—–-]*(?=#\S)")
+# граница camelCase: строчная → заглавная («headOfSupport» → head|Of|Support)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-zа-яё])(?=[A-ZА-ЯЁ])")
+# короткие предлоги/союзы — внутри фразы остаются строчными («Head of Support»)
+_SHORT_PREPS = frozenset((
+    "of", "and", "in", "for", "at", "the", "a", "an", "to", "or", "by", "on",
+    "на", "в", "и", "для", "или", "от", "к",
+))
+
+
+def _beautify_camel(tag: str) -> str:
+    """«headOfSupport» → «Head of Support»: camelCase по границам слов, короткие
+    предлоги внутри фразы — строчными. Аббревиатуры (BDM, SEO) и обычные слова
+    не меняются, кроме первой буквы."""
+    parts = _CAMEL_SPLIT_RE.split(tag)
+    out: list[str] = []
+    for i, p in enumerate(parts):
+        if i and p.lower() in _SHORT_PREPS:
+            out.append(p.lower())
+        else:
+            out.append(p[:1].upper() + p[1:])
+    return " ".join(out)
 
 
 def clean_title(title: str) -> str:
@@ -641,11 +665,27 @@ def clean_title(title: str) -> str:
     «Senior Dev #Web3 #Crypto» → «Senior Dev»;
     «#Вакансия #MediaBuyer #TeamLead» → «MediaBuyer» (первый содержательный
     тег). Кавычки, скобки, «+», «/», внутренние эмодзи — не трогаем.
+    Служебный счётчик канала («2696 #Вакансия #headOfSupport …», правка 02.12)
+    превращается в название из первого содержательного тега с раскусыванием
+    camelCase: «Head of Support». Заголовок без единой буквы («2696») — не
+    название: пустая строка, рендеры подставят честное «Вакансия».
     Не распозналось — исходная строка как есть (хуже не делаем).
     """
     raw = " ".join((title or "").split())
     if not raw:
         return ""
+    m = _COUNTER_HEAD_RE.match(raw)
+    if m:
+        # счётчик канала: номера не бывает в названии — берём первый
+        # содержательный тег хвоста («headOfSupport» → «Head of Support»);
+        # тегов не нашлось — работаем с остатком как с обычным заголовком
+        tags = [w.lstrip("#").strip(_TAG_PUNCT)
+                for w in raw[m.end():].split() if w.startswith("#")]
+        specific = [t for t in tags if t.lower() not in _GENERIC_TAGS]
+        pick = specific[0] if specific else (tags[0] if tags else "")
+        if pick:
+            return _beautify_camel(pick)
+        raw = raw[m.end():].strip()
     words = raw.split(" ")
     if words[0].startswith("#") and all(w.startswith("#") for w in words):
         tags = [w.lstrip("#").strip(_TAG_PUNCT) for w in words]
@@ -662,6 +702,10 @@ def clean_title(title: str) -> str:
         t = _LEAD_NOISE_RE.sub("", t)
         t = _TAIL_NOISE_RE.sub("", t)
         t = " ".join(t.split())
+    # заголовок из цифр и разделителей без единой буквы («2696», «2696/97») —
+    # не название: пустая строка, рендеры подставят честное «Вакансия»
+    if t and not re.search(r"[A-Za-zА-Яа-яЁё]", t) and re.search(r"\d", t):
+        return ""
     return t or raw
 
 

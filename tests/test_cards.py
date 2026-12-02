@@ -389,6 +389,31 @@ def test_clean_title_strips_source_noise():
     assert clean_title("🔥🔥") == "🔥🔥"
 
 
+def test_clean_title_channel_counter():
+    """Служебный счётчик канала-источника («2696 #Вакансия #теги …») — не
+    название: первый содержательный тег с раскусыванием camelCase (02.12).
+    Так помечены посты сетки crypto-каналов; раньше clean_title оставлял
+    от такой строки голое число, и карточка уходила с «2696» в шапке."""
+    from app.parsing import clean_title
+
+    assert clean_title(
+        "2696 #Вакансия #headOfSupport #CustomerSupport #Fintech #Fulltime #Remote #Удаленно"
+    ) == "Head of Support"
+    assert clean_title(
+        "2688 #Вакансия #HeadOfBusinessDevelopment #BizDev #Fintech"
+    ) == "Head of Business Development"
+    assert clean_title("2687 #Вакансия #CFO #Treasury") == "CFO"
+    assert clean_title("2694 #Вакансия #BizDev #BDM") == "Biz Dev"
+    # аббревиатуры и обычные слова camelCase не рвём там, где не нужно
+    assert clean_title("2696 #Вакансия #BDM #Fintech") == "BDM"
+    # голое число (без тегов) — вообще не название: пустая строка
+    assert clean_title("2696") == ""
+    assert clean_title("2696/97") == ""
+    # настоящие названия с цифрами не трогаем
+    assert clean_title("2027 FP&A Intern (Crypto)") == "2027 FP&A Intern (Crypto)"
+    assert clean_title("2D Artist (iGaming)") == "2D Artist (iGaming)"
+
+
 def test_render_uses_clean_title_everywhere():
     """Мусор источника не попадает ни в один рендер — при этом сырой title
     на месте (им считает dedup_hash, БД хранит как есть)."""
