@@ -37,6 +37,8 @@ from .parsing import (
     TGContact,
     Vacancy,
     detect_work_format,
+    is_counter_line as _is_counter_line,
+    list_items_after as _list_items_after,
 )
 
 # ---------------------------------------------------------------- числa
@@ -183,32 +185,9 @@ _TITLE_STOP_RE = re.compile(  # правая часть сплита не пох
 # жирная часть семантически и есть должность, остальное строкой описания
 _MD_TITLE_RE = re.compile(r"^(?:\*{2}(?P<b>[^*]+?)\*{2}|#{1,4}\s+(?P<h>.+?))\s*(?P<rest>.*)$")
 
-# Служебная строка каналов-источников: счётчик вакансии и/или хэштеги БЕЗ
-# названия должности («2696 #Вакансия #headOfSupport #Fintech …» — так метят
-# посты сетка crypto-каналов; «#Резюме #KOL …» — резюме). Название живёт на
-# СЛЕДУЮЩЕЙ строке («Требуется Head of Support»), а заголовок из служебной
-# строки после чистки хэштегов в рендере превращается в голое число — карточка
-# уходит в канал с «2696» вместо должности (жалоба владельца 02.12).
-_TAG_TOKEN_RE = re.compile(r"#\S+")
-# «общие» слова, которые сами по себе ничего не называют
-_COUNTER_WORDS_RE = re.compile(
-    r"(?i)\b(?:вакан(?:сия|сии|ия)|работа|резюме|job|jobs|career|hiring|hot|urgent)\b")
-# цифры и разделители — то, что остаётся от счётчика после снятия хэштегов/слов
-_COUNTER_RESIDUE_RE = re.compile(r"[\d№#.,:;·|—–\-\s]+")
-
-
-def _is_counter_line(ln: str) -> bool:
-    """Служебная строка без названия: номер-счётчик и/или хэштеги.
-
-    Выкидываем хэштеги и «общие» слова (вакансия/резюме/…): если осталась
-    только циферно-разделительная крошка — строка служебная. Строка с хоть
-    одним «настоящим» словом («2D Artist», «2027 FP&A Intern») — не служебная.
-    """
-    if not (ln or "").strip():
-        return False
-    s = _TAG_TOKEN_RE.sub("", ln)
-    s = _COUNTER_WORDS_RE.sub(" ", s)
-    return not _COUNTER_RESIDUE_RE.sub("", s)
+# Служебные строки каналов-источников («2696 #Вакансия #теги», «#Резюме …»,
+# «#media_buyer») распознаёт parsing.is_counter_line — общая логика с
+# ремонтом старых payload'ов (repair_counter_title) и clean_title.
 
 
 def _is_header_like(line: str) -> bool:
@@ -435,6 +414,12 @@ def parse_vacancy_text(
                 t, c = _split_title_company(ln)
                 title, company = t or title, c or company
                 desc_lines[i] = ""
+                # подводка к списку должностей («Требуются:») сама по себе пуста —
+                # дополняем заголовок первыми пунктами списка из описания
+                if title.endswith(":"):
+                    extra = _list_items_after(desc_lines, i + 1)
+                    if extra:
+                        title = title.rstrip(": ") + ": " + extra
             break  # первая содержательная строка — кандидат на заголовок
 
     # 3) «в компанию X» / «от компании X» внутри текста

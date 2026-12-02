@@ -538,3 +538,84 @@ def test_manual_publish_end_to_end():
     job = sv.db.get_job(v.job_id)
     assert job["mod_status"] == "posted" and job["chan_msg_id"] == 4242
     sv.db.close()
+
+
+# ------------------------------------------------- ремонт старых payload'ов (02.12)
+# До правки textparse посты каналов с служебной первой строкой («2696 #Вакансия
+# #теги», «#media_buyer») ложились в очередь с заголовком-счётчиком, а настоящее
+# название должности оставалось первой строкой описания. При публикации из
+# очереди заголовок ремонтируется и сохраняется в БД (дайджест, закрытие).
+
+OLD_COUNTER_PAYLOAD_TEXT = (
+    "2696 #Вакансия #headOfSupport #CustomerSupport #Fintech #Remote\n"
+    "Требуется Head of Support\n"
+    "Обязанности: руководить отделом поддержки, выстраивать процессы.\n"
+    "Требования: опыт от 1 года в финтехе.\n"
+    "Контакты: @OnlyG3"
+)
+
+
+def _old_style_vacancy():
+    """Vacancy «как парсил старый код»: заголовок — служебная строка,
+    название — в описании (имитируем вручную, parse_vacancy_text уже чинит)."""
+    v = parse_vacancy_text(OLD_COUNTER_PAYLOAD_TEXT)
+    v.title = ("2696 #Вакансия #headOfSupport #CustomerSupport #Fintech #Remote")
+    v.description = (
+        "Требуется Head of Support\n"
+        "Обязанности: руководить отделом поддержки, выстраивать процессы.\n"
+        "Требования: опыт от 1 года в финтехе.\n"
+        "Контакты: @OnlyG3"
+    )
+    return v
+
+
+def test_repair_counter_title_fixes_old_payload():
+    from app.parsing import repair_counter_title
+
+    v = _old_style_vacancy()
+    assert repair_counter_title(v) is True
+    assert v.title == "Требуется Head of Support"
+    assert "Требуется Head of Support" not in v.description
+    assert "Обязанности" in v.description
+    # подводка к списку должностей — заголовок дополнен пунктами
+    multi = parse_vacancy_text(
+        "2700 #Вакансия #MediaBuyer #TeamLead #Web3 #Remote\n"
+        "Требуются:\n"
+        "▪️Media Buyer (Web3 / Crypto)\n"
+        "▪️Team Lead (Web3 / Crypto)\n"
+        "Опыт от года. Контакты: @hr_w"
+    )
+    assert multi.title == "Требуются: Media Buyer (Web3 / Crypto) / Team Lead (Web3 / Crypto)"
+    assert multi.description.startswith("▪️Media Buyer")
+    # нормальный заголовок — ремонт не трогает
+    ok = sample_vacancy()
+    before = ok.title
+    assert repair_counter_title(ok) is False
+    assert ok.title == before and "Senior Solidity" in ok.title
+
+
+def test_publish_job_repairs_counter_title():
+    """Публикация старой очереди со счётчиком: пост в канал выходит с
+    настоящим названием, заголовок и payload в БД обновлены (дайджест
+    вечера и «Закрыть вакансию» видят правильное название)."""
+    from app.parsing import repair_counter_title
+
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    sender = FakeSender()
+    services = make_services(db=db, sender=sender)
+    v = _old_style_vacancy()
+    db.add_job(v.job_id, v.slug, v.url, title=v.title)
+    db.save_moderation(v.job_id, vacancy_to_payload(v))
+    assert asyncio.run(publish_job(v.job_id, services)) == "ok"
+    # пост в канал — с названием должности, не «2696»
+    assert sender.sent == [(CHANNEL, "Требуется Head of Support")]
+    sent_v = sender.vacancies[0]
+    assert "Обязанности" in sent_v.description
+    # БД починена: title для дайджеста, payload для правки поста
+    job = db.get_job(v.job_id)
+    assert job["title"] == "Требуется Head of Support"
+    fixed = vacancy_from_payload(job["payload"])
+    assert fixed.title == "Требуется Head of Support"
+    # повторная публикация не чинит заново (заголовок уже нормальный)
+    assert repair_counter_title(fixed) is False
+    db.close()

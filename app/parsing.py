@@ -657,6 +657,89 @@ def _beautify_camel(tag: str) -> str:
     return " ".join(out)
 
 
+# Служебная строка каналов-источников: счётчик вакансии и/или хэштеги БЕЗ
+# названия должности («2696 #Вакансия #headOfSupport #Fintech …» — так метят
+# посты сетка crypto-каналов; «#Резюме #KOL …» — резюме; «#media_buyer» —
+# тематический тег). Название должности живёт на СЛЕДУЮЩЕЙ строке поста.
+_TAG_TOKEN_RE = re.compile(r"#\S+")
+# «общие» слова, которые сами по себе ничего не называют
+_COUNTER_WORDS_RE = re.compile(
+    r"(?i)\b(?:вакан(?:сия|сии|ия)|работа|резюме|job|jobs|career|hiring|hot|urgent)\b")
+# цифры и разделители — то, что остаётся от счётчика после снятия хэштегов/слов
+_COUNTER_RESIDUE_RE = re.compile(r"[\d№#.,:;·|—–\-\s]+")
+
+
+def is_counter_line(ln: str) -> bool:
+    """Служебная строка без названия: номер-счётчик и/или хэштеги.
+
+    Выкидываем хэштеги и «общие» слова (вакансия/резюме/…): если осталась
+    только циферно-разделительная крошка — строка служебная. Строка с хоть
+    одним «настоящим» словом («2D Artist», «2027 FP&A Intern») — не служебная.
+    """
+    if not (ln or "").strip():
+        return False
+    s = _TAG_TOKEN_RE.sub("", ln)
+    s = _COUNTER_WORDS_RE.sub(" ", s)
+    return not _COUNTER_RESIDUE_RE.sub("", s)
+
+
+def list_items_after(lines: list[str], start: int, max_items: int = 2,
+                     cap: int = 70) -> str:
+    """Первые пункты списка, следующие за строкой-подводкой («Требуются:»).
+
+    «Требуются:\n▪️Media Buyer (Web3)\n▪️Team Lead (Web3)» → «Media Buyer (Web3) /
+    Team Lead (Web3)». Маркеры-пули срезаем. Пусто/не список/служебное — «»:
+    подводка без списка — не заголовок для дополнения.
+    """
+    items: list[str] = []
+    for ln in lines[start:start + max_items + 1]:
+        s = ln.strip()
+        if not s:
+            break
+        bare = s.lstrip("▪️▫️•●○·*–—-›→ ")
+        if not bare or is_counter_line(s):
+            break
+        items.append(bare)
+        if len(" / ".join(items)) > cap or len(items) >= max_items:
+            break
+    if not items:
+        return ""
+    joined = " / ".join(items)
+    return joined if len(joined) <= cap + 20 else items[0]
+
+
+def repair_counter_title(v: "Vacancy") -> bool:
+    """Чинит Vacancy со служебным заголовком-счётчиком (правка 02.12).
+
+    Старые payload'ы в очереди модерации (до правки textparse): заголовок —
+    «2696 #Вакансия #теги» или «#media_buyer», а НАСТОЯЩЕЕ название должности
+    осталось первой строкой описания. Заголовком становится первая
+    содержательная строка описания (короткая, не служебная), из описания она
+    убирается — карточка при публикации в канал выходит с честным названием.
+
+    True — заголовок заменён; False — чинить нечего (заголовок нормальный).
+    """
+    if not v.title or not is_counter_line(v.title):
+        return False
+    lines = (v.description or "").split("\n")
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or is_counter_line(s):
+            continue
+        if 0 < len(s) <= 90 and not re.search(r"[.!?](\s|$)", s[:-1] or s):
+            v.title = s
+            del lines[i]
+            # подводка к списку должностей («Требуются:») сама по себе пуста —
+            # дополняем первыми пунктами списка, что остались в описании
+            if s.endswith(":"):
+                extra = list_items_after(lines, i)
+                if extra:
+                    v.title = s.rstrip(": ") + ": " + extra
+            v.description = "\n".join(lines).strip()
+            return True
+    return False
+
+
 def clean_title(title: str) -> str:
     """Заголовок для показа в карточке: без эмодзи/пуль по краям и без
     хэштег-хвостов источника.
