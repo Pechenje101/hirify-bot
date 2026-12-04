@@ -1,0 +1,48 @@
+name: fetch-openapi
+
+# Разовая загрузка официальной спецификации Agent API:
+#   GET https://api.hirify.me/api/agent/openapi.json → docs/hirify-agent-openapi.json
+# Эндпоинт публичный (ключ не нужен). Спека коммитится в репозиторий как
+# документация контракта (docs/ НЕ в .gitignore — см. задачу миграции на REST).
+# Запуск вручную (workflow_dispatch) на любой ветке.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Скачать openapi.json
+        run: |
+          mkdir -p docs
+          curl -fsSL --retry 3 --max-time 60 \
+            -H "Accept: application/json" \
+            "https://api.hirify.me/api/agent/openapi.json" \
+            -o docs/hirify-agent-openapi.json
+          python3 - <<'PY'
+          import json
+          spec = json.load(open("docs/hirify-agent-openapi.json"))
+          info = spec.get("info") or {}
+          paths = spec.get("paths") or {}
+          print(f"openapi {spec.get('openapi')} | {info.get('title')} "
+                f"v{info.get('version')} | эндпоинтов: {len(paths)}")
+          assert spec.get("openapi", "").startswith("3."), "ждём OpenAPI 3.x"
+          assert paths, "спека без эндпоинтов — что-то не то"
+          PY
+      - name: Закоммитить в текущую ветку
+        run: |
+          git config user.name  "hirify-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add docs/hirify-agent-openapi.json
+          if git diff --cached --quiet; then
+            echo "Спека не изменилась"
+          else
+            git commit -m "docs(hirify): официальная спецификация Agent API (openapi.json)"
+            git pull --rebase -X theirs --autostash || true
+            git push
+          fi
