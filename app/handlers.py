@@ -148,7 +148,12 @@ async def cmd_start(message: Message, services: Services):
         return
     services.db.add_subscriber(message.chat.id, message.from_user.username if message.from_user else None)
     await message.answer(
-        texts.WELCOME.format(rhythm=texts.poll_rhythm(services.cfg.poll_minutes)),
+        texts.WELCOME.format(
+            rhythm=texts.poll_rhythm(services.cfg.poll_minutes),
+            contacts_note=(texts.CONTACTS_NOTE_REST
+                           if services.cfg.hirify_source_mode == "rest"
+                           else texts.CONTACTS_NOTE_COOKIE),
+        ),
         parse_mode="HTML", disable_web_page_preview=True,
     )
     # сразу покажем демо-карточку (в выбранном подписчиком виде), чтобы был понятен формат
@@ -163,8 +168,13 @@ async def cmd_start(message: Message, services: Services):
 
 @router.message(Command("help"))
 async def cmd_help(message: Message, services: Services):
+    # шаг 2 зависит от режима источника: rest — официальный API (ключ у
+    # владельца), cookie — легаси-инструкция аварийного пути
+    step = (texts.SOURCE_STEP_REST if services.cfg.hirify_source_mode == "rest"
+            else texts.SOURCE_STEP_COOKIE)
     await message.answer(
-        texts.HELP.format(rhythm=texts.poll_rhythm(services.cfg.poll_minutes)),
+        texts.HELP.format(rhythm=texts.poll_rhythm(services.cfg.poll_minutes),
+                          source_step=step),
         parse_mode="HTML", disable_web_page_preview=True,
     )
 
