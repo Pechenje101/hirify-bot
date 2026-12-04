@@ -1,0 +1,53 @@
+name: demo-card
+
+# РУЧНАЯ демо-отправка одной реальной вакансии из официального REST-каталога
+# hirify в личку владельцу (кнопка «Run workflow»). Живая проверка рестовой
+# эпохи без ожидания свежей вакансии в фиде: карточка собирается тем же
+# продовым кодом (tools/demo_rest_card.py), БД не меняется, бота не трогает
+# (своя concurrency-группа — раны бота не замещаются).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: demo-card
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Свежая БД с main (только чтение — выбрать уже известную вакансию)
+        run: |
+          git fetch origin main
+          git checkout origin/main -- data/hirify_bot.db \
+            || echo "БД на main нет — демо возьмёт первую вакансию каталога"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+
+      - name: Отправка демо-карточки владельцу
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          # публичный слой официального API; ключ не обязателен — без него
+          # контакты ищутся резолвом, не вышло — карточка с кнопкой на hirify.me
+          HIRIFY_AGENT_KEY: ${{ secrets.HIRIFY_AGENT_KEY }}
+          HIRIFY_SOURCE_MODE: 'rest'
+          CONTACTS_MODE: 'reveal'
+          HIRIFY_LIST_PAGES: '2'
+          HIRIFY_DAILY_BUDGET: '4500'
+          HIRIFY_FEEDS: 'remote,global,crypto'
+          INDUSTRY_STRICT: '1'
+          LOG_LEVEL: INFO
+        run: python tools/demo_rest_card.py
