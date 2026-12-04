@@ -310,6 +310,14 @@ class Monitor:
             stats["fetch_failed"] += 1
             return False
 
+        # источник прохода — для строки наблюдаемости (T5): бесплатное ведро
+        # против «платного моря» scout/global (считаем все взятые из каталога)
+        src = (detail.card.source or "").lower()
+        if src in self.cfg.hirify_free_sources:
+            stats["telegram"] += 1
+        elif src in RESOLVE_ONLY_SOURCES:
+            stats["scout"] += 1
+
         # дешёвый префильтр по элементу каталога (без затрат бюджета)
         reason = self._prefilter_reason(item, feed)
         if reason:
@@ -325,14 +333,6 @@ class Monitor:
             return False
 
         v = vacancy_from_rest_detail(detail, feed)
-
-        # источник прохода — для строки наблюдаемости (T5): бесплатное ведро
-        # против «платного моря» scout/global
-        src = (detail.card.source or "").lower()
-        if src in self.cfg.hirify_free_sources:
-            stats["telegram"] += 1
-        elif src in RESOLVE_ONLY_SOURCES:
-            stats["scout"] += 1
 
         # строгие фильтры ДО контактов (см. докстринг)
         skip = self._strict_filter_reason(v, feed)
