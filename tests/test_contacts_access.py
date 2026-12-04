@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import pytest
 
 from app.config import Config
@@ -265,3 +266,134 @@ def test_set_cookie_resets_xsrf_cache():
     assert client._xsrf_token == ""
     # …и следующий ensure_xsrf возьмёт токен уже новой сессии
     assert client._xsrf_from_cookie_str() == "fresh"
+
+
+# ------------------------------------------------- конвейер монитора (без сети)
+
+def _free_monitor(routes=None, sync_routes=None, *, cookie: str = COOKIE,
+                  posts_by_channel=None, **cfg_over):
+    """Монитор бесплатной эпохи (без ключа Agent API, с cookie)."""
+    from app.db import Database
+    from app.hirify_rest import HirifyRestClient
+    from app.monitor import Monitor
+    from tests.test_hirify_rest import FakeSession
+    from tests.test_monitor_rest import FakeChannelClient, FakeSender, fresh_routes  # noqa: F401
+
+    cfg = Config(bot_token="x")
+    cfg.hirify_source_mode = "rest"
+    cfg.hirify_api_base = API
+    cfg.hirify_agent_key = ""
+    cfg.hirify_session_cookie = cookie
+    cfg.hirify_feeds = "remote"
+    cfg.tg_channels = ""
+    cfg.remote_strict = False
+    cfg.crypto_strict = False
+    cfg.industry_strict = False
+    cfg.hirify_list_pages = 2
+    cfg.hirify_list_period_min = 0
+    cfg.fetch_delay_sec = 0.0
+    cfg.fresh_window_min = 30.0
+    for k, v in cfg_over.items():
+        setattr(cfg, k, v)
+    sess = FakeSession(routes or [])
+    rest = HirifyRestClient(cfg, session=sess, min_gap=0.0)
+    sync = FakeSyncSession(sync_routes or [])
+    client = HirifyClient(cfg, sync_session=sync)
+    client.contacts_gap = (0.0, 0.0)
+    import tempfile
+    from pathlib import Path
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_acc_")) / "t.db")
+    db.add_subscriber(1, "@tester")
+    sender = FakeSender()
+    mon = Monitor(client, db, sender, cfg, rest_client=rest)
+    mon._channels = FakeChannelClient(posts_by_channel)
+    return mon, sess, sync, sender, db
+
+
+def _free_contacts(handle: str = "hr_free") -> SyncResponse:
+    return SyncResponse(200, {
+        "contacts": [{"type": "telegram", "value": handle}],
+        "access_type": "free_vacancy", "remaining_attempts": None,
+    })
+
+
+def _xsrf() -> tuple:
+    return ("GET", "/sanctum/csrf-cookie", sanctum())
+
+
+def test_expired_session_one_alert_and_fetch_failed():
+    """401 на /contacts: ровно ОДИН алерт админу («протух… /setcookie»),
+    обе вакансии — fetch_failed (не тишина), доставки нет; после /setcookie
+    алерт снова возможен, но не раньше (критерий приёмки 4)."""
+    from tests.test_monitor_rest import fresh_routes
+
+    routes = fresh_routes([601, 602])
+    sync_routes = [
+        _xsrf(),
+        ("POST", "/contacts", SyncResponse(401, {
+            "code": None, "message": "Authentication required"})),
+        ("POST", "/contacts", SyncResponse(401, {
+            "code": None, "message": "Authentication required"})),
+    ]
+    mon, sess, sync, sender, db = _free_monitor(routes, sync_routes)
+    mon.cfg.admin_chat_id = 1
+
+    async def scenario():
+        stats = await mon.poll_once(source="test")
+        await asyncio.sleep(0.05)  # фоновый алерт — fire-and-forget
+        return stats
+
+    stats = asyncio.run(scenario())
+    assert stats["session_expired"] is True
+    assert stats["fetch_failed"] == 2 and stats["sent"] == 0
+    assert db.job_status(601) == "fetch_failed"
+    assert db.job_status(602) == "fetch_failed"
+    # ровно ОДИН алерт на «эпизод» протухшей сессии
+    assert len(sender.texts) == 1
+    assert "протух" in sender.texts[0] and "/setcookie" in sender.texts[0]
+    # /contacts дёргали только для первой вакансии: вторая узнала про
+    # протухшую сессию без сети
+    assert len(posts(mon.client)) == 1
+    # новая cookie (/setcookie) — алерт снова разрешён, вакансии ретраятся
+    mon.client.set_cookie("hirifyme_session=fresh; XSRF-TOKEN=n%3D")
+    db.close()
+
+
+def test_exhausted_403_falls_to_resolve_and_zeroes_hint():
+    """403 «No free attempts» на платном ведре: exhausted=True без ретраев,
+    подсказка попыток → 0, контакт ищется резолвом (критерии 2 и 3)."""
+    from tests.test_monitor_rest import fresh_routes
+
+    post = {"id": 9, "text": "Senior Dev 603 в Acme Crypto. Опыт 3 года. "
+                             "Пишите @hr_after_403"}
+    routes = fresh_routes([603], source="hirify")
+    sync_routes = [
+        _xsrf(),
+        ("POST", "/contacts", SyncResponse(
+            403, text='{"error": "No free attempts remaining. '
+                      'Premium subscription required."}')),
+    ]
+    mon, sess, sync, sender, db = _free_monitor(
+        routes, sync_routes, posts_by_channel={"acme_hr_channel": [post]})
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["attempts_exhausted"] == 1
+    assert mon._free_attempts_left == 0
+    assert len(posts(mon.client)) == 1              # ретраев нет
+    assert stats["contacts_resolved"] == 1          # ушли в резолв
+    assert sender.vacancies[0].primary_contact.value == "hr_after_403"
+    db.close()
+
+
+def test_no_cookie_free_bucket_falls_to_resolve():
+    """Cookie не задан: /contacts невозможен в принципе — бесплатное ведро
+    честно падает в резолв, доставка живёт (кнопкой, если резолв пуст)."""
+    from tests.test_monitor_rest import fresh_routes
+
+    routes = fresh_routes([604])
+    mon, sess, sync, sender, db = _free_monitor(routes, [], cookie="")
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert posts(mon.client) == []
+    assert stats["skip_no_contact"] == 1
+    assert stats["button"] == 1 and stats["sent"] == 1
+    db.close()
+

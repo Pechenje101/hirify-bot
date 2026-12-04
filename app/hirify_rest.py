@@ -172,7 +172,8 @@ class VacancyDetail:
     text — HTML с <br />; контакт вырезан сайтом как %contact_placeholder%;
     clear_text — то же без разметки; application_channel — куда откликаться
     (исходный канал вакансии); contacts_type — тип контакта (пусто = контактов
-    нет вовсе, reveal не нужен).
+    нет вовсе, reveal не нужен). contacts — приделанные монитором контакты
+    (T3: /contacts бесплатной эпохи или резолв) — до доставки пусто.
     """
     card: VacancyCard
     text: str = ""
@@ -181,6 +182,7 @@ class VacancyDetail:
     contacts_type: str = ""
     original_title: str = ""
     raw: dict = field(default_factory=dict)
+    contacts: list = field(default_factory=list)
 
     @classmethod
     def from_raw(cls, raw: dict) -> "VacancyDetail":
@@ -201,6 +203,18 @@ class VacancyDetail:
     def has_contacts(self) -> bool:
         """Есть ли ЧТО вскрывать: contacts_type пустой → reveal не нужен вовсе."""
         return bool(self.contacts_type)
+
+    @property
+    def source(self) -> str:
+        """Источник вакансии (telegram|scout|global|hirify|ru|ru_global|hh):
+        решает, чьё ведро доступа у контактов (проверено живьём:
+        telegram ↔ free_vacancy — безлимит; прочие — free_attempt, 3/сутки)."""
+        return self.card.source
+
+    @property
+    def slug(self) -> str:
+        """Полный слаг (id-имя) — ключ эндпоинта контактов и БД."""
+        return self.card.slug
 
 
 # join_names живёт в parsing.py (общий помощник полей сайта)

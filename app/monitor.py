@@ -10,10 +10,12 @@ from typing import Optional
 
 from .db import Database
 from .channels import ChannelClient, channel_job_id
+from .config import RESOLVE_ONLY_SOURCES
 from .moderation import moderation_active, queue_for_moderation
 from .hirify import (
-    HirifyAutomationError, HirifyAuthError, HirifyClient, HirifyError,
-    HirifyNotFound, HirifyRestrictedError,
+    ContactsResult, HirifyAttemptsExhausted, HirifyAutomationError,
+    HirifyAuthError, HirifyClient, HirifyError, HirifyNotFound,
+    HirifyRestrictedError, HirifySessionExpired,
 )
 from .hirify_rest import (
     HirifyApiError, HirifyAuthError as RestAuthError, HirifyQuotaError,
@@ -60,6 +62,17 @@ AUTOMATION_POLL_SEC = 30 * 60
 # Джиттер интервала опроса: «ровно каждые N минут» — классическая подпись
 # бота; человек ходит по сайту неровно. X0.8–1.35 от базового интервала.
 POLL_JITTER = (0.8, 1.35)
+# Бесплатные попытки контактов на аккаунт в сутки (ведро free_attempt,
+# проверено живьём): подсказка в памяти монитора — истину говорит
+# remaining_attempts ответа сервера.
+FREE_ATTEMPTS_PER_DAY = 3
+
+
+def _utc_today() -> str:
+    """Дата UTC (ключ суточного счётчика попыток; сброс в полночь UTC)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 # Суточный ритм человека: ночью (01:00–06:59 МСК) мы спим — «тихие» проходы
 # удлиняются втрое; утром первый проход за день глубокий («метла», та же
 # что после паузы автоматизации) — собирает ночной бэклог с запасом страниц.
@@ -112,6 +125,14 @@ class Monitor:
         self._auth_hour_ts: list[float] = []
         self._auth_day = int(self._load_ts("auth_views_count"))
         self._auth_day_date = (self.db.get_setting("auth_views_date") or "").strip()
+        # бесплатные попытки /contacts (3/сутки): подсказка в памяти, истина —
+        # remaining_attempts ответа; сброс в полночь UTC (T6 добавит БД-счётчик)
+        self._attempts_day = _utc_today()
+        self._free_attempts_left = FREE_ATTEMPTS_PER_DAY
+        # «эпизод» протухшей сессии: до смены cookie повторных алертов нет,
+        # /contacts не дёргаем вовсе (HirifySessionExpired без сети)
+        self._session_alerted_cookie = ""
+        self._session_expired_cookie = ""
         self._pause_just_expired = False
         self._running = False
         self._busy = False
@@ -253,10 +274,15 @@ class Monitor:
 
     async def _process_rest_job(self, job_id: int, slug: str, url: str, feed, item: dict,
                                 detail, subscribers: list[dict], stats: dict) -> bool:
-        """(3-rest) вакансия официального API: префильтр → адресаты →
-        «контактов нет вовсе» → строгие фильтры → контакты (кэш → reveal →
-        резолв) → доставка. Контактов нет — карточка с кнопкой (reveal по
-        нажатию или ссылка на публичную страницу в деградированном режиме)."""
+        """(3-rest) вакансия официального API: префильтр → адресаты → строгие
+        фильтры → политика контактов (T3: кэш → бесплатное ведро → бережёные
+        free_attempt → резолв; Plus-ключ — прежний reveal) → доставка.
+
+        Контактов нет у автора (contacts_type пуст) — карточка «некуда
+        откликаться» не нужна вовсе; не добыли — карточка с кнопкой
+        (reveal по нажатию или ссылка на публичную страницу без ключа).
+        Строгие фильтры — ДО контактов: попытки бесплатного аккаунта не
+        тратятся на вакансии, которые до подписчиков не дойдут."""
         self.db.add_job(job_id, slug, url, source="hirify_rest", vacancy_id=job_id)
         stats["total"] += 1
         if detail is None:  # источник не смог открыть карточку — ретрай следующим проходом
@@ -280,15 +306,15 @@ class Monitor:
 
         v = vacancy_from_rest_detail(detail, feed)
 
-        # КОНТАКТОВ НЕТ ВООБЩЕ (contacts_type пуст): reveal не тратим,
-        # карточка «некуда откликаться» не нужна — как у TG-постов без контакта
-        if not detail.has_contacts:
-            self.db.update_job_parsed(job_id, title=v.title, company=v.company, salary=v.salary)
-            self.db.mark_job(job_id, "skipped_no_contact")
-            stats["skipped"] += 1
-            log.debug("job %d: contacts_type пуст — контактов нет, пропускаю", job_id)
-            return False
+        # источник прохода — для строки наблюдаемости (T5): бесплатное ведро
+        # против «платного моря» scout/global
+        src = (detail.card.source or "").lower()
+        if src in self.cfg.hirify_free_sources:
+            stats["telegram"] += 1
+        elif src in RESOLVE_ONLY_SOURCES:
+            stats["scout"] += 1
 
+        # строгие фильтры ДО контактов (см. докстринг)
         skip = self._strict_filter_reason(v, feed)
         if skip:
             self.db.mark_job(job_id, skip)
@@ -296,15 +322,29 @@ class Monitor:
             log.debug("job %d: строгий фильтр → %s", job_id, skip)
             return False
 
-        contacts = await self._rest_contacts(job_id, detail, stats)
-        if contacts:
-            v.contacts = contacts
+        # политика контактов (T3); протухшая сессия — наверх: вакансия ждёт
+        # свежей cookie (fetch_failed), тишины не будет
+        try:
+            got = await self._prefetch_contacts(detail, stats)
+        except HirifySessionExpired as e:
+            self._on_session_expired(job_id, stats, e)
+            return False
+
+        if got:
+            v.contacts = detail.contacts
             self.db.update_job_parsed(
                 job_id, title=v.title, company=v.company, salary=v.salary,
                 tg_contacts=self._tg_contacts_json(v),
             )
-            log.info("job %d: контакты получены (%d) — карточка с «Написать рекрутеру»",
-                     job_id, len(contacts))
+            log.info("job %d: контакты получены — карточка с «Написать рекрутеру»", job_id)
+        elif not detail.has_contacts:
+            # КОНТАКТОВ НЕТ ВООБЩЕ (contacts_type пуст): карточка «некуда
+            # откликаться» не нужна — как у TG-постов без контакта
+            self.db.update_job_parsed(job_id, title=v.title, company=v.company, salary=v.salary)
+            self.db.mark_job(job_id, "skipped_no_contact")
+            stats["skipped"] += 1
+            log.debug("job %d: contacts_type пуст — контактов нет, пропускаю", job_id)
+            return False
         else:
             v.contacts_by_button = True
             v.reveal_available = bool(self.cfg.hirify_agent_key) \
@@ -316,6 +356,199 @@ class Monitor:
         await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между вакансиями
         await self._deliver_vacancy(job_id, v, recipients, stats)
         return False
+
+    # --------------------------------------- политика контактов (бесплатная эпоха)
+
+    async def _prefetch_contacts(self, job, stats: dict) -> bool:
+        """(T3) Контакты бесплатного аккаунта, порядок строгий:
+
+        0. contacts_type пуст — у автора контактов нет, не тратить ничего;
+           кэш — повторно одни и те же контакты не достаём (для free_attempt
+           это деньги); Plus-ключ — прежний reveal-конвейер Agent API;
+        1. бесплатное ведро (HIRIFY_FREE_SOURCES, source=telegram ↔
+           access_type=free_vacancy) — безлимит, берём всегда;
+        2. платное ведро — попытки бережём: free_only → мимо; scout/global и
+           contacts_type=[url] → только резолв; свои источники (hirify/ru/
+           ru_global) — одна попытка, если остаток больше CONTACTS_MIN_ATTEMPTS;
+        3. резолв в исходный ТГ-пост (без cookie и попыток).
+
+        job — VacancyDetail (contacts_type/source/slug/contacts). True —
+        контакты приделаны (карточка с «Написать рекрутеру»). Протухшая
+        сессия пробрасывается наверх (алерт админу + fetch_failed)."""
+        # политика бесплатного пути выключена — контакты не достаём вовсе
+        # (Plus-путь живёт по CONTACTS_MODE, как раньше)
+        if not self.cfg.hirify_agent_key and self.cfg.contacts_policy == "off":
+            return False
+
+        # 0. Контактов не было у автора — не тратить ничего.
+        if not job.contacts_type:
+            stats["skip_no_contact_type"] += 1
+            return False
+
+        vid = job.card.vacancy_id
+        if vid:
+            cached = self.db.get_resolved(vid)
+            if cached and cached.get("contacts"):
+                job.contacts = contacts_from_cached(cached["contacts"])
+                stats["prefetch"] += 1
+                log.debug("job %d: контакты из кэша (%s)", vid, cached.get("source"))
+                return True
+
+        # Plus-ключ: прежний конвейер reveal (Agent API — не для бесплатного
+        # аккаунта, но имеющим ключ поведение не меняем)
+        if self.cfg.hirify_agent_key:
+            found = await self._rest_contacts(vid, job, stats)
+            if found:
+                job.contacts = found
+                return True
+            return False
+
+        # 1. Бесплатное ведро: безлимит, берём всегда.
+        if job.source in self.cfg.hirify_free_sources:
+            res = await self._contacts_call(job, stats)
+            if res is not None and res.contacts:
+                self._store_contacts(job, res.contacts, "free_vacancy",
+                                     "contacts_free", stats)
+                return True
+            # пусто в бесплатном ведре (или сбой) -> падаем в резолв, не в счётчик
+            return await self._resolve_contacts(job, stats)
+
+        # 2. Платное ведро: бесплатные попытки бережём.
+        if self.cfg.contacts_policy == "free_only":
+            stats["skip_paid_source"] += 1
+            return False
+
+        # scout/global — «платное море» (223k карьерных url, они и так в
+        # apply_url): попытки не тратим, контакт только резолвом (T4)
+        if job.source in RESOLVE_ONLY_SOURCES:
+            return await self._resolve_contacts(job, stats)
+
+        # contacts_type=[url] — контакт это ссылка на карьерную страницу,
+        # она уже лежит в apply_url: попытку не тратим
+        if self._url_only_contacts(job):
+            return await self._resolve_contacts(job, stats)
+
+        if self._free_attempts_left > self.cfg.contacts_min_attempts:
+            res = await self._contacts_call(job, stats)
+            if res is not None and res.exhausted:
+                self._free_attempts_left = 0
+                stats["attempts_exhausted"] += 1
+                return await self._resolve_contacts(job, stats)
+            if res is not None and res.remaining_attempts is not None:
+                self._free_attempts_left = res.remaining_attempts
+            if res is not None and res.contacts:
+                self._store_contacts(job, res.contacts, "free_attempt",
+                                     "contacts_attempt", stats)
+                return True
+
+        return await self._resolve_contacts(job, stats)
+
+    @staticmethod
+    def _url_only_contacts(job) -> bool:
+        """Контакт вакансии — только карьерная ссылка (contacts_type=[url]):
+        она и так в apply_url карточки, попытку на неё не тратим."""
+        types = {t.strip().lower() for t in (job.contacts_type or "").split(",")}
+        return types == {"url"}
+
+    async def _contacts_call(self, job, stats: dict) -> ContactsResult | None:
+        """Один вызов POST /api/vacancies/{slug}/contacts (клиент синхронный
+        → to_thread) с гигиеной бесплатной эпохи: без cookie не ходим,
+        известную-протухшую сессию не дёргаем (HirifySessionExpired без
+        сети), сбой сети/флага — не ошибка (резолв). None — «не сходили»."""
+        if not self.client.has_cookie:
+            log.debug("vacancy %s: /contacts без cookie невозможен — резолв", job.slug)
+            return None
+        if self._session_expired_cookie and self._session_expired_cookie == self.client.cookie:
+            # сессия уже известна как протухшая (до /setcookie): в сеть не
+            # ходим, наверх — вакансия ждёт свежей сессии (fetch_failed)
+            raise HirifySessionExpired(
+                "сессия hirify известна как протухшая — обновите через /setcookie")
+        try:
+            return await asyncio.to_thread(self.client.contacts, job.slug)
+        except HirifyAttemptsExhausted:
+            # клиент помнит исчерпание этого дня — не дёргаем до сброса
+            # (страховка: обычно _free_attempts_left блокирует раньше)
+            self._free_attempts_left = 0
+            stats["attempts_exhausted"] += 1
+            return ContactsResult((), None, 0, exhausted=True)
+        except HirifyAutomationError as e:
+            minutes = self.register_automation_hit(e, [])
+            log.warning("vacancy %s: /contacts поймал флаг автоматизации — пауза %d мин, дальше резолв",
+                        job.slug, minutes)
+            return None
+        except HirifyError as e:
+            # сеть/таймаут/5xx/битый формат — не роняем доставку: резолв
+            log.debug("vacancy %s: /contacts не удался (%s) — резолв", job.slug, e)
+            return None
+
+    def _store_contacts(self, job, found: tuple, origin: str,
+                        stat_key: str, stats: dict) -> None:
+        """Материализовать добытые через /contacts контакты: на вакансию
+        (job.contacts → карточка «Написать рекрутеру»), в кэш БД (это ведро
+        больше не дёргаем) и в статистику прохода."""
+        tg = [c.as_tg(origin) for c in found]
+        job.contacts = tg
+        self.db.save_resolved(job.card.vacancy_id, job.slug,
+                              cached_as_json(tg), origin, 1.0)
+        stats[stat_key] += 1
+        stats["prefetch"] += 1
+
+    async def _resolve_contacts(self, job, stats: dict) -> bool:
+        """(T3·резолв) Контакт в исходном Telegram-посте (без cookie и
+        попыток): отпечаток вокруг %contact_placeholder% + заголовок,
+        поиск в application_channel и каналах CONTACTS_RESOLVE_CHANNELS
+        (анонимно, t.me/s/). Пусто — не ошибка: карточка уйдёт с кнопкой."""
+        if self.cfg.contacts_policy == "off" or not (
+            job.application_channel or self.cfg.contacts_resolve_channels
+        ):
+            stats["skip_no_contact"] += 1
+            return False
+        resolved, score = await self._resolve_contacts_rest(job)
+        if resolved:
+            job.contacts = resolved
+            self.db.save_resolved(job.card.vacancy_id, job.slug,
+                                  cached_as_json(resolved), "resolve", score)
+            stats["contacts_resolved"] += 1
+            stats["prefetch"] += 1
+            return True
+        stats["skip_no_contact"] += 1
+        return False
+
+    def _on_session_expired(self, job_id: int, stats: dict, e: Exception) -> None:
+        """Протухшая сессия (401 на /contacts): вакансия — fetch_failed
+        (ретрай после /setcookie), ОДИН алерт админу, session=expired в
+        строке прохода. Остаток прохода /contacts не дёргает вовсе."""
+        stats["session_expired"] = True
+        self._session_expired_cookie = self.client.cookie
+        self.db.mark_job(job_id, "fetch_failed")
+        stats["fetch_failed"] += 1
+        log.error("Сессия hirify (cookie) не принимается: %s — обновите через /setcookie", e)
+        self._warn_session_expired()
+
+    def _warn_session_expired(self) -> None:
+        """Алерт о протухшей cookie — ОДИН раз до успешного обновления:
+        смена cookie командой /setcookie снова разрешает алерт."""
+        cookie = self.client.cookie
+        if not cookie or self._session_alerted_cookie == cookie:
+            return
+        self._session_alerted_cookie = cookie
+        from . import texts
+
+        self._fire_and_forget_text(
+            self._ops_recipients(self.db.subscriber_settings()),
+            texts.SESSION_EXPIRED_HINT,
+        )
+
+    def _reset_attempts_day_if_due(self) -> None:
+        """Полночь UTC — новые сутки: счётчик бесплатных попыток снова 3
+        (подсказка; истину скажет remaining_attempts первого ответа)."""
+        today = _utc_today()
+        if today == self._attempts_day:
+            return
+        self._attempts_day = today
+        self._free_attempts_left = FREE_ATTEMPTS_PER_DAY
+        log.info("Полночь UTC: счётчик бесплатных попыток контактов сброшен (%d)",
+                 FREE_ATTEMPTS_PER_DAY)
 
     async def _rest_contacts(self, job_id: int, detail, stats: dict) -> list:
         """(3-rest·контакты) порядок T4: кэш resolved → reveal (режим reveal,
@@ -561,6 +794,12 @@ class Monitor:
             "anon": 0, "button": 0, "prefetch": 0, "cookie_warn": False,
             "automation_pause": False,
             "quota_deferred": 0, "duplicates": 0,
+            # бесплатная эпоха контактов (T3/T5): источники прохода и вёдра
+            "telegram": 0, "scout": 0,
+            "contacts_free": 0, "contacts_attempt": 0, "contacts_resolved": 0,
+            "attempts_exhausted": 0, "skip_no_contact_type": 0,
+            "skip_paid_source": 0, "skip_no_contact": 0,
+            "session_expired": False,
         }
 
     @staticmethod
@@ -622,6 +861,9 @@ class Monitor:
         или _process_hirify_job (элементы фида hirify).
         """
         stats = self._new_stats()
+
+        # полночь UTC — сброс суточного счётчика бесплатных попыток контактов
+        self._reset_attempts_day_if_due()
 
         pages = self._sweep_pages()
 
@@ -956,7 +1198,7 @@ class Monitor:
             )
             stats["anon"] += 1
             log.info("job %d: контакт виден анонимно — доставлено без запросов аккаунта", job_id)
-        elif await self._prefetch_contacts(job_id, url, v, stats):
+        elif await self._prefetch_contacts_button(job_id, url, v, stats):
             # контакт достали самим: карточка уходит как у ТГ-каналов —
             # с «Написать рекрутеру» (контакты уже в v.contacts, и в БД)
             self.db.update_job_parsed(
@@ -971,7 +1213,7 @@ class Monitor:
             log.info("job %d: карточка доставлена — контакты по кнопке (ноль запросов аккаунта)", job_id)
         await self._deliver_vacancy(job_id, v, recipients, stats)
 
-    async def _prefetch_contacts(self, job_id: int, url: str, v, stats: dict) -> bool:
+    async def _prefetch_contacts_button(self, job_id: int, url: str, v, stats: dict) -> bool:
         """ОДИН auth-запрос контактов ПЕРЕД доставкой (CONTACTS_PREFETCH) —
         тот же, что делает кнопка «Показать контакты», только бот сам,
         без нажатия человека (решение владельца 01.12: владелец проверил —
