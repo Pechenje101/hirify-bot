@@ -242,6 +242,24 @@ class Monitor:
             line += f", по /me осталось {remaining}"
         log.info("hirify API сутки: %s", line)
 
+    def _contacts_pass_log(self, stats: dict) -> None:
+        """(T5) ОДНА строка прохода бесплатной эпохи контактов: что прошли по
+        вёдрам, что взяли и чем, сколько попыток осталось, жива ли сессия.
+
+        attempts_left — подсказка из памяти (истина — remaining_attempts
+        ответа сервера); session=expired — был 401 на /contacts (алерт
+        админу уже улетел, до /setcookie /contacts не дёргается)."""
+        session = "expired" if stats.get("session_expired") else "ok"
+        log.info(
+            "hirify pass: fetched=%d telegram=%d scout=%d contacts_free=%d"
+            " contacts_attempt=%d contacts_resolved=%d skip_no_contact=%d"
+            " attempts_left=%d session=%s",
+            stats.get("total", 0), stats.get("telegram", 0), stats.get("scout", 0),
+            stats.get("contacts_free", 0), stats.get("contacts_attempt", 0),
+            stats.get("contacts_resolved", 0), stats.get("skip_no_contact", 0),
+            self._free_attempts_left, session,
+        )
+
     def _channel_client(self) -> ChannelClient:
         """Анонимный читатель t.me/s/<канал> — общий для ТГ-источников и резолва."""
         if self._channels is None:
@@ -828,29 +846,32 @@ class Monitor:
 
         Возвращает счётчики {total, sent, skipped, filtered, failed,
         fetch_failed, send_failed, no_audience, cookie_warn, automation_pause,
-        quota_deferred}.
+        quota_deferred, …} — полный набор см. _new_stats.
         """
         max_jobs = limit if limit is not None else self.cfg.max_per_poll
         if self._busy:
             log.warning("poll_once уже выполняется — пропускаю повторный запуск")
             return self._new_stats()
         self._busy = True
+        stats = self._new_stats()
         try:
-            return await self._poll_impl(source, max_jobs)
+            stats = await self._poll_impl(source, max_jobs)
         finally:
             self._busy = False
             self._last_poll_ts = time.time()
             # в БД: следующий ран эстафеты продолжит отсчёт свежести с того же места
             self.db.set_setting("last_poll_ts", str(int(self._last_poll_ts)))
-            # строка расхода официального API — ровно одна на проход, в КОНЦЕ
-            # (учитывает reveal-ы этого прохода)
+            # строки расхода — ровно по одной на проход, в КОНЦЕ (учитывают
+            # этот проход): официальное API (Plus) и политика контактов (T5)
             if self.cfg.hirify_source_mode == "rest":
                 try:
                     self._rest_pass_end_log()
                 except Exception:  # noqa: BLE001 — лог не должен ронять цикл
                     log.exception("Не удалось записать строку расхода rest-API")
+                self._contacts_pass_log(stats)
             # «сняли флаг»-сообщение — только про СВЕЖЕИСТЕКШУЮ паузу, один раз
             self._pause_just_expired = False
+        return stats
 
     async def _poll_impl(self, source: str, max_jobs: int) -> dict:
         """Один проход, разложенный на именованные фазы (каждая — экран кода):

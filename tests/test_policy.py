@@ -296,3 +296,71 @@ def test_midnight_utc_resets_attempts_hint():
     mon._reset_attempts_day_if_due()
     assert mon._free_attempts_left == 3
     db.close()
+
+
+# ------------------------------------------------------------- наблюдаемость (T5)
+
+def test_pass_log_line_one_per_pass(caplog):
+    """(T5) Ровно ОДНА строка «hirify pass: …» на проход — со всеми полями
+    политики: вёдра, попытки, сессия (критерии 2 и 3 читаются из неё)."""
+    import logging
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_hirify_rest import card_raw, listing
+
+    now = datetime.now(timezone.utc)
+    stamp = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    cards = [
+        card_raw(510, source="telegram", created_at=stamp, updated_at=stamp),
+        card_raw(511, source="scout", created_at=stamp, updated_at=stamp),
+    ]
+    routes = [("GET", "/api/vacancies?", listing(cards))]
+    for vid, src in ((510, "telegram"), (511, "scout")):
+        routes.append(("GET", f"/api/vacancies/{vid}-",
+                       FakeResponse(200, rest_detail_raw(
+                           vid, source=src, created_at=stamp, updated_at=stamp))))
+    sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
+    mon, rest, sess, sync, sender, db = make_free_monitor(routes, sync_routes)
+    with caplog.at_level(logging.INFO, logger="hirify.monitor"):
+        stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["total"] == 2
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("hirify pass:")]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "fetched=2" in line
+    assert "telegram=1" in line and "scout=1" in line
+    assert "contacts_free=1" in line
+    assert "contacts_attempt=0" in line      # попытки — только на бесплатном ведре
+    assert "skip_no_contact=1" in line       # scout: резолв пуст
+    assert "attempts_left=3" in line         # счётчик не тронут
+    assert "session=ok" in line
+    db.close()
+
+
+def test_pass_log_line_session_expired(caplog):
+    """Протухшая сессия видна в строке прохода: session=expired (и алерт
+    админу уже улетел — ровно один)."""
+    import logging
+
+    from tests.test_contacts_access import SyncResponse
+
+    routes = fresh_routes([512])
+    sync_routes = [
+        xsrf_route(),
+        ("POST", "/contacts", SyncResponse(401, {
+            "code": None, "message": "Authentication required"})),
+    ]
+    mon, rest, sess, sync, sender, db = make_free_monitor(routes, sync_routes)
+
+    async def scenario():
+        stats = await mon.poll_once(source="test")
+        await asyncio.sleep(0.05)  # fire-and-forget алерт
+        return stats
+
+    with caplog.at_level(logging.INFO, logger="hirify.monitor"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records
+             if r.getMessage().startswith("hirify pass:")]
+    assert len(lines) == 1 and "session=expired" in lines[0]
+    db.close()

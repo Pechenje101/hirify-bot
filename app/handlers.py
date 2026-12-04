@@ -1125,18 +1125,11 @@ async def cmd_setcookie(message: Message, command: CommandObject, services: Serv
     Только администратор (см. _ensure_admin): чужой cookie подменит сессию
     и рассылка пойдёт из-под чужого аккаунта.
 
-    В режиме rest СКРЫТО: cookie-путь — аварийный, при официальном API
-    команда не нужна (и из меню убрана). Включить cookie-путь можно
-    env-ом HIRIFY_SOURCE_MODE=cookie."""
+    Работает и в режиме rest: на бесплатном пути cookie — единственный
+    способ получать контакты (POST /api/vacancies/{slug}/contacts), это
+    не наследие, а рабочий механизм; /setcookie обновляет его на ходу и
+    заодно сбрасывает кэш XSRF-токена и алерт о протухшей сессии."""
     if not await _ensure_admin(message, services):
-        return
-    if services.cfg.hirify_source_mode == "rest":
-        await message.answer(
-            "🛠 Бот работает на официальном REST/Agent API — cookie не нужен.\n"
-            "Если нужно аварийное переключение на старый путь: задайте "
-            "<code>HIRIFY_SOURCE_MODE=cookie</code> в окружении.",
-            parse_mode="HTML",
-        )
         return
     raw = (command.args or "").strip()
     if not raw or "=" not in raw or len(raw) < 20:

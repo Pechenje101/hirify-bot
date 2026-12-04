@@ -122,20 +122,75 @@ def test_degraded_no_key_no_crash_on_quota_pause_settings():
     db.close()
 
 
-def test_setcookie_hidden_in_rest_mode():
-    """/setcookie в rest-режиме отвечает «cookie не нужен» и НЕ принимает строку."""
+def test_setcookie_visible_and_working_in_rest_mode():
+    """/setcookie в rest-режиме доступен и ПРИНИМАЕТ строку: на бесплатном
+    пути cookie — единственный способ получать контакты (это рабочий
+    механизм, не наследие); обновление сбрасывает кэш XSRF клиента."""
+    from types import SimpleNamespace
+
+    from aiogram.filters import CommandObject
+
     from app.config import Config as C
+    from app.db import Database
+    from app.handlers import cmd_setcookie
+    from app.hirify import HirifyClient
 
     cfg = C(bot_token="x")
     cfg.hirify_source_mode = "rest"
-    # main.visible_commands: /setcookie скрыт из меню
-    from main import visible_commands, BOT_COMMANDS
+    # main.visible_commands: /setcookie в меню и в rest-режиме
+    from main import BOT_COMMANDS, visible_commands
     cmds = visible_commands(cfg)
-    assert all(c.command != "setcookie" for c in cmds)
-    assert len(cmds) == len(BOT_COMMANDS) - 1
-    # в cookie-режиме — на месте (аварийный путь)
-    cfg.hirify_source_mode = "cookie"
-    assert any(c.command == "setcookie" for c in visible_commands(cfg))
+    assert any(c.command == "setcookie" for c in cmds)
+    assert len(cmds) == len(BOT_COMMANDS)
+
+    class _Msg:
+        def __init__(self):
+            self.answers: list[str] = []
+            self.deleted = 0
+            # минимальные поля для _ensure_admin (личный чат, админ не задан)
+            self.chat = SimpleNamespace(id=1, type="private")
+
+        async def answer(self, text, **kw):
+            self.answers.append(text)
+
+        async def delete(self):
+            self.deleted += 1
+
+    import tempfile
+    from pathlib import Path
+
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_setc_")) / "t.db")
+    client = HirifyClient(cfg)
+    client._xsrf_token = "старый-токен"
+    services = SimpleNamespace(cfg=cfg, client=client, db=db)
+    msg = _Msg()
+    raw = "hirifyme_session=fresh; remember_web=xyz; XSRF-TOKEN=tok%3D"
+    asyncio.run(cmd_setcookie(msg, CommandObject(args=raw), services))
+    # cookie принят (а не «cookie не нужен»), клиент обновлён, XSRF сброшен
+    assert msg.answers and "не нужен" not in msg.answers[0]
+    assert client.cookie == raw
+    assert client._xsrf_token == ""
+    assert db.get_setting("hirify_cookie") == raw
+    assert msg.deleted == 1
+    db.close()
+
+
+def test_policy_off_publishes_without_contacts_public_link():
+    """CONTACTS_POLICY=off: бот публикует без контактов — ни /contacts, ни
+    резолва; кнопка карточки ведёт на публичную страницу hirify.me/jobs/{slug}."""
+    routes = fresh_routes([306])
+    mon, rest, sess, sender, db = make_rest_monitor(routes, key="")  # бесплатный путь
+    mon.cfg.contacts_policy = "off"
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["sent"] == 1 and stats["button"] == 1
+    assert stats["contacts_free"] == 0 and stats["contacts_resolved"] == 0
+    v = sender.vacancies[0]
+    assert not v.has_direct_contact
+    btn = [b for row in inline_keyboard(v).inline_keyboard for b in row][0]
+    assert btn.url == "https://hirify.me/jobs/306-senior-306-dev"
+    # только публичные GET — /contacts не дёргался вовсе
+    assert all(c["method"] == "GET" for c in sess.calls)
+    db.close()
 
 
 @pytest.mark.parametrize("mode", ["reveal", "resolve", "off"])

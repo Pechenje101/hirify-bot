@@ -210,7 +210,7 @@ COOKIE_SET = "🍪 Cookie обновлён и сохранён — теперь 
 COOKIE_SET_EPHEMERAL = (
     "⚠️ Сейчас бот работает в режиме автоперезапуска (GitHub Actions): этот cookie "
     "действует до ближайшего перезапуска. Чтобы он стал постоянным, обновите секрет "
-    "HIRIFY_COOKIE в настройках репозитория (Settings → Secrets and variables → Actions) "
+    "HIRIFY_SESSION_COOKIE в настройках репозитория (Settings → Secrets and variables → Actions) "
     "и перезапустите ран."
 )
 COOKIE_HINT = (

@@ -44,11 +44,10 @@ BOT_COMMANDS = [
 
 
 def visible_commands(cfg) -> list[BotCommand]:
-    """Меню команд: /setcookie скрыт в режиме rest (cookie-путь — аварийный
-    и не используется, команда только путает)."""
-    if cfg.hirify_source_mode == "rest":
-        return [c for c in BOT_COMMANDS if c.command != "setcookie"]
-    return BOT_COMMANDS
+    """Меню команд. /setcookie доступен всегда: в бесплатную эпоху cookie —
+    единственный способ получать контакты (обновляется на ходу, см.
+    HIRIFY_SESSION_COOKIE / алерт о протухшей сессии)."""
+    return list(BOT_COMMANDS)
 
 
 def setup_logging(cfg) -> None:
@@ -61,7 +60,7 @@ def setup_logging(cfg) -> None:
 
 def log_startup_mode(cfg, has_cookie: bool = False) -> None:
     """Стартовая строка режима — ровно ОДНА ошибка в деградированном режиме
-    (бот жив: публичный слой без ключа, контакты — резолвом, кнопка на hirify)."""
+    (бот жив: публичный слой без ключа, контакты — cookie + резолв)."""
     if cfg.hirify_source_mode != "rest":
         log.info("Бот запущен (АВАРИЙНЫЙ cookie-путь). Cookie: %s",
                  "есть" if has_cookie else "нет (см. /help)")
@@ -73,9 +72,11 @@ def log_startup_mode(cfg, has_cookie: bool = False) -> None:
         log.info("Бот запущен. Источник: официальный REST/Agent API; режим контактов: %s", mode)
         return
     log.error(
-        "HIRIFY_AGENT_KEY не задан — деградированный режим: вакансии и тексты "
-        "из публичного REST API, контакты — только резолвом в исходный пост; "
-        "кнопка карточки ведёт на hirify.me/jobs/{slug}")
+        "HIRIFY_AGENT_KEY не задан — работаем на бесплатном пути контактов: "
+        "вакансии и тексты из публичного REST API, контакты — через cookie "
+        "(HIRIFY_SESSION_COOKIE%s, обновление — /setcookie) и резолв в исходный "
+        "пост; без cookie кнопка карточки ведёт на hirify.me/jobs/{slug}",
+        "" if has_cookie else " НЕ ЗАДАН")
 
 
 async def run() -> None:
