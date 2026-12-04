@@ -56,6 +56,14 @@ class Vacancy:
     # карточка ушла сразу, а кнопка «Показать контакты» сделает 1 auth-запрос
     # по нажатию человека (живой интерес вместо пачки авто-просмотров)
     contacts_by_button: bool = False
+    # rest-эпоха: готовый отпечаток дедупа (company+title+work_format+cities),
+    # вычислен по карточке каталога ЕЩЁ ДО reveal/полного текста; пусто —
+    # дедуп доставки посчитает классический dedup_hash(title+company)
+    dedup_key: str = ""
+    # rest-эпоха: может ли кнопка «Показать контакты» реально достать контакт
+    # (ключ агента есть и режим контактов != off). False (деградированный
+    # режим) — под карточкой кнопка-ссылка на публичную страницу hirify.
+    reveal_available: bool = False
 
     @property
     def has_direct_contact(self) -> bool:
@@ -590,6 +598,7 @@ def vacancy_to_payload(v: Vacancy) -> str:
         "source_type": v.source_type, "contacts_hidden": v.contacts_hidden,
         "feed_key": v.feed_key, "feed_label": v.feed_label,
         "contacts_by_button": v.contacts_by_button,
+        "dedup_key": v.dedup_key, "reveal_available": v.reveal_available,
         "contacts": [
             {"kind": c.kind, "value": c.value, "display": c.display,
              "url": c.url, "source": c.source} for c in v.contacts
@@ -814,6 +823,21 @@ def dedup_hash(v: Vacancy) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
+def rest_dedup_hash(company: str, title: str, work_format: str = "",
+                    cities: str = "") -> str:
+    """Отпечаток НОВЫХ (rest-эпоха) записей: company_title + title +
+    work_format + cities — БЕЗ текста описания. Пресет из карточки каталога
+    доступен ДО reveal и до полного текста, поэтому дедуп работает ещё на
+    этапе листинга (detail не запрашивается для копий). Пустой заголовок —
+    «»: как у dedup_hash, лучше промолчать, чем съесть уникальные вакансии.
+    """
+    title = _norm_text(title or "")
+    if not title:
+        return ""
+    key = "|".join(_norm_text(x or "") for x in (company, title, work_format, cities))
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()
+
+
 def vacancy_from_payload(raw: str | None) -> Optional[Vacancy]:
     """Обратное к vacancy_to_payload; мусор/пусто → None (не поднимаем)."""
     try:
@@ -848,6 +872,8 @@ def vacancy_from_payload(raw: str | None) -> Optional[Vacancy]:
             feed_key=str(d.get("feed_key") or ""),
             feed_label=str(d.get("feed_label") or ""),
             contacts_by_button=bool(d.get("contacts_by_button")),
+            dedup_key=str(d.get("dedup_key") or ""),
+            reveal_available=bool(d.get("reveal_available")),
         )
     except (TypeError, ValueError):
         return None
