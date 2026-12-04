@@ -838,6 +838,60 @@ def rest_dedup_hash(company: str, title: str, work_format: str = "",
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
+def join_names(value) -> str:
+    """['remote'] | [{'name':'Middle'}] | 'remote' → строка через запятую.
+
+    Защитное сведение полей сайта (work_format/grades/cities/regions бывают
+    списком строк, списком словарей или строкой) к человекочитаемой строке.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for v in value:
+            if isinstance(v, dict):
+                name = v.get("name") or v.get("title")
+                if name:
+                    parts.append(str(name))
+            elif v is not None and str(v).strip():
+                parts.append(str(v))
+        return ", ".join(parts)
+    return str(value)
+
+
+CONTACT_PLACEHOLDER = "%contact_placeholder%"
+
+
+def vacancy_from_rest_detail(detail, feed=None) -> Vacancy:
+    """Vacancy из VacancyDetail официального REST API (публичная карточка).
+
+    Поля карточки — как из элемента фида (тот же сырой словарь); полное
+    описание — из clear_text/text (контакт вырезан сайтом как
+    %contact_placeholder% — заменяем на «…», контакт живёт на кнопке);
+    dedup_key — отпечаток rest-эпохи (company+title+work_format+cities),
+    считается без текста описания и доступен ещё на этапе листинга.
+    """
+    from .hirify_rest import VacancyDetail  # локально: разрыв цикла импортов
+
+    assert isinstance(detail, VacancyDetail)
+    card = detail.card
+    v = vacancy_from_feed_item(card.raw, card.public_url, feed)
+    body = (detail.clear_text or detail.text or card.tldr or "")
+    body = body.replace(CONTACT_PLACEHOLDER, "…")
+    v.description = _clean_description(body)
+    if detail.original_title and not v.title:
+        v.title = detail.original_title
+    v.dedup_key = rest_dedup_hash(
+        company=card.company,
+        title=card.title or v.title,
+        work_format=card.work_format,
+        cities=join_names(card.raw.get("cities")),
+    )
+    return v
+
+
 def vacancy_from_payload(raw: str | None) -> Optional[Vacancy]:
     """Обратное к vacancy_to_payload; мусор/пусто → None (не поднимаем)."""
     try:

@@ -58,9 +58,24 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts    INTEGER NOT NULL DEFAULT 0,
     first_seen  TEXT NOT NULL,
     sent_at     TEXT,
-    status      TEXT NOT NULL DEFAULT 'new'  -- new|sent|skipped_no_contact|failed|fetch_failed|send_failed
+    status      TEXT NOT NULL DEFAULT 'new',  -- new|sent|skipped_no_contact|failed|fetch_failed|send_failed
+    -- rest-эпоха: числовой id вакансии hirify (NULL — легаси/ТГ) и источник
+    vacancy_id  INTEGER,
+    source      TEXT NOT NULL DEFAULT ''      -- hirify_rest | tg | '' (легаси-cookie)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+
+-- Кэш вскрытых/разрешённых контактов: повторный reveal одного vacancy_id —
+-- НИКОГДА (квота контактов отдельная и дорогая). score — уверенность
+-- резолва (reveal=1.0, резолв по отпечатку — ниже).
+CREATE TABLE IF NOT EXISTS resolved (
+    vacancy_id INTEGER PRIMARY KEY,
+    slug       TEXT NOT NULL DEFAULT '',
+    contacts   TEXT NOT NULL DEFAULT '[]',
+    source     TEXT NOT NULL DEFAULT '',   -- reveal | resolve
+    score      REAL NOT NULL DEFAULT 0,
+    ts         TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS subscribers (
     chat_id     INTEGER PRIMARY KEY,
@@ -128,8 +143,26 @@ class Database:
             ):
                 if name not in cols:
                     self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+            # миграция старых баз: rest-эпоха — числовой vacancy_id hirify и
+            # источник записи (hirify_rest | tg | '' = легаси-cookie)
+            for name, ddl in (
+                ("vacancy_id", "INTEGER"),
+                ("source", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in cols:
+                    self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(dedup_hash)"
+            )
+            # индексы rest-эпохи — строго ПОСЛЕ миграции колонок: легаси-базы
+            # приходят без vacancy_id, а CREATE INDEX в SCHEMA выполнялся бы
+            # до ALTER'а и падал (индекс по несуществующей колонке)
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_vacancy_id"
+                " ON jobs(vacancy_id) WHERE vacancy_id IS NOT NULL"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_slug ON jobs(slug)"
             )
             # миграция старых баз: настройки подписчика (feeds, silent, display)
             scols = {r[1] for r in self.conn.execute("PRAGMA table_info(subscribers)")}
@@ -197,7 +230,7 @@ class Database:
             row = self.conn.execute(
                 "SELECT job_id, slug, url, title, company, salary, tg_contacts,"
                 " attempts, first_seen, sent_at, status, mod_status, payload,"
-                " dedup_hash, chan_msg_id, posted_at"
+                " dedup_hash, chan_msg_id, posted_at, vacancy_id, source"
                 " FROM jobs WHERE job_id=?",
                 (job_id,),
             ).fetchone()
@@ -241,12 +274,19 @@ class Database:
         company: str = "",
         salary: str = "",
         tg_contacts: list | None = None,
+        source: str = "",
+        vacancy_id: int | None = None,
     ) -> None:
+        """Новая вакансия (INSERT OR IGNORE: повторное добавление — noop).
+
+        rest-эпоха: source='hirify_rest' и vacancy_id — числовой id hirify
+        (уникальный индекс не даст задвоить одну вакансию разными job_id)."""
         with _LOCK:
             self.conn.execute(
                 """INSERT OR IGNORE INTO jobs
-                   (job_id, slug, url, title, company, salary, tg_contacts, first_seen, status)
-                   VALUES (?,?,?,?,?,?,?,?, 'new')""",
+                   (job_id, slug, url, title, company, salary, tg_contacts,
+                    first_seen, status, source, vacancy_id)
+                   VALUES (?,?,?,?,?,?,?,?, 'new', ?, ?)""",
                 (
                     job_id,
                     slug,
@@ -256,6 +296,8 @@ class Database:
                     salary,
                     json.dumps(tg_contacts or [], ensure_ascii=False),
                     _now(),
+                    source,
+                    vacancy_id,
                 ),
             )
             self.conn.commit()
@@ -361,6 +403,44 @@ class Database:
                 (dedup_hash, job_id, cutoff),
             ).fetchone()
         return row["job_id"] if row else None
+
+    # ---------- кэш контактов (rest-эпоха) ----------
+
+    def get_resolved(self, vacancy_id: int) -> dict | None:
+        """Кэш вскрытых/разрешённых контактов вакансии (reveal — дорогая
+        отдельная квота: повторный reveal одного vacancy_id — НИКОГДА)."""
+        with _LOCK:
+            row = self.conn.execute(
+                "SELECT vacancy_id, slug, contacts, source, score, ts"
+                " FROM resolved WHERE vacancy_id=?",
+                (int(vacancy_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["contacts"] = json.loads(d.get("contacts") or "[]")
+        except (TypeError, ValueError):
+            d["contacts"] = []
+        return d
+
+    def save_resolved(self, vacancy_id: int, slug: str, contacts: list,
+                      source: str, score: float = 1.0) -> None:
+        """Запомнить контакты вакансии (source: 'reveal' | 'resolve')."""
+        with _LOCK:
+            self.conn.execute(
+                "INSERT INTO resolved (vacancy_id, slug, contacts, source, score, ts)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(vacancy_id) DO UPDATE SET"
+                " contacts=excluded.contacts, source=excluded.source,"
+                " score=excluded.score, ts=excluded.ts",
+                (
+                    int(vacancy_id), slug or "",
+                    json.dumps(contacts or [], ensure_ascii=False),
+                    source, float(score), _now(),
+                ),
+            )
+            self.conn.commit()
 
     # ---------- модерация публикаций ----------
 

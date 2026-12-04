@@ -21,6 +21,7 @@ from .digest import (
     render_digest, selection_keyboard, selection_text, sessions, suggest,
 )
 from .hirify import HirifyAutomationError, HirifyRestrictedError
+from .hirify_rest import HirifyApiError, HirifyAuthError, HirifyQuotaError
 from .moderation import (
     auto_bind_channel, close_job, delete_post, manage_keyboard,
     moderation_target, offer_manual_moderation, panel_keyboard,
@@ -110,8 +111,8 @@ async def _ensure_private(message: Message) -> bool:
         return True
     try:
         await message.answer(texts.PRIVATE_ONLY)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log.debug("best-effort действие не удалось: %s", e)
     return False
 
 
@@ -133,8 +134,8 @@ async def _ensure_admin(message: Message, services: Services) -> bool:
     if not _is_admin(services.cfg, message):
         try:
             await message.answer("🔒 Команда доступна только администратору бота.")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("best-effort действие не удалось: %s", e)
         return False
     return True
 
@@ -321,6 +322,24 @@ async def cmd_stats(message: Message, services: Services):
     )
 
 
+def _fmt_source_status(services: Services) -> str:
+    """Строка источника для /status: rest-эпоха — режим API + ключ + квота;
+    cookie-путь — прежняя строка про cookie."""
+    cfg = services.cfg
+    if cfg.hirify_source_mode != "rest":
+        return "• Источник: сайт (аварийный cookie-путь)\n" + _fmt_cookie(services.client)
+    mode = cfg.effective_contacts_mode
+    if not cfg.hirify_agent_key:
+        key = "• Agent API: ключа нет — деградированный режим (контакты резолвом)"
+    else:
+        key = f"• Agent API: ключ задан, контакты — {mode}"
+    mon = services.monitor
+    left = mon.quota_left_sec
+    if left > 0:
+        key += f"; квота на паузе ещё {left / 60:.0f} мин"
+    return f"• Источник: официальный REST/Agent API (контакты: {mode})\n{key}"
+
+
 @router.message(Command("status"))
 async def cmd_status(message: Message, services: Services):
     # cookie и состояние мониторинга — не для общего чата: показываем только в личке
@@ -347,7 +366,7 @@ async def cmd_status(message: Message, services: Services):
             interval=interval,
             fast_sec=int(services.cfg.fast_poll_sec),
             feeds=html_mod.escape(feeds),
-            cookie=_fmt_cookie(services.client),
+            cookie=_fmt_source_status(services),
             rich=fmt,
             automation=automation,
             subs=len(services.db.subscriber_ids()),
@@ -420,8 +439,8 @@ async def on_settings_callback(cb: CallbackQuery, services: Services):
         await cb.message.edit_reply_markup(
             reply_markup=_settings_keyboard(services.cfg.feeds, chosen, silent, display)
         )
-    except Exception:  # noqa: BLE001 — старое сообщение могли удалить
-        pass
+    except Exception as e:  # noqa: BLE001 — старое сообщение могли удалить
+        log.debug("best-effort действие не удалось — старое сообщение могли удалить: %s", e)
     if action == "display":
         # сразу показываем карточку в новом виде: видно, чем именно теперь
         # приходят вакансии (пузырь/rich/классика), без ожидания новой вакансии
@@ -432,8 +451,8 @@ async def on_settings_callback(cb: CallbackQuery, services: Services):
                 chat_id, demo_vacancy(), display=display, silent=True,
             )
             sent = True
-        except Exception:  # noqa: BLE001 — демо не критично, настройка уже сохранена
-            pass
+        except Exception as e:  # noqa: BLE001 — демо не критично, настройка уже сохранена
+            log.debug("best-effort действие не удалось — демо не критично, настройка уже сохранена: %s", e)
         note = " — отправил демо-карточку" if sent else ""
         await cb.answer(f"Вид карточек: {label}{note}")
     else:
@@ -450,13 +469,71 @@ _CNT_LAST: dict[tuple[int, int], float] = {}
 _CNT_COOLDOWN_SEC = 20  # анти-даблклик; кнопка остаётся на карточке
 
 
+async def _rest_fetch_contacts(job: dict, rest, mon, db) -> tuple[str, list[dict]]:
+    """Кнопка «Показать контакты» в rest-режиме: кэш → reveal по числовому
+    vacancy_id (кэш в jobs И в resolved — повторный reveal никогда).
+
+    Исходы как у cookie-ветки + "nokey" (ключа нет — в деградированном
+    режиме кнопки-callback на карточке нет, это страховка) и "off".
+    """
+    mode = mon.cfg.effective_contacts_mode
+    if mode == "off":
+        return "off", []
+    left = mon.quota_left_sec
+    if left > 0:
+        return f"pause:{left / 60:.0f}", []
+    if not mon.cfg.hirify_agent_key:
+        return "nokey", []
+    job_id = int(job.get("job_id") or 0)
+    vacancy_id = int(job.get("vacancy_id") or 0)
+    if vacancy_id < 1:
+        return "noid", []
+    cached = db.get_resolved(vacancy_id)
+    if cached and cached.get("contacts"):
+        entries = _entries_from_cached(cached["contacts"])
+        if entries:
+            db.set_job_contacts(job_id, entries)
+            return "ok", entries
+    try:
+        await asyncio.sleep(random.uniform(0.6, 2.5))  # живой темп, не метроном
+        found = await asyncio.to_thread(rest.reveal, vacancy_id)
+    except HirifyQuotaError as e:
+        until = mon.rest_quota_pause(e)
+        return f"pause:{max(0.0, (until - time.time()) / 60):.0f}", []
+    except HirifyAuthError:
+        return "nokey", []
+    except HirifyApiError as e:
+        log.warning("Кнопка «контакты» (vacancy %s): %s", vacancy_id, e.code)
+        return "fail", []
+    if not found:
+        return "empty", []
+    entries = [{"kind": c.kind, "value": c.value, "display": c.display} for c in found]
+    db.save_resolved(vacancy_id, str(job.get("slug") or ""),
+                     [{"kind": c.kind, "value": c.value, "display": c.display,
+                       "url": c.url} for c in found], "reveal", 1.0)
+    db.set_job_contacts(job_id, entries)
+    return "ok", entries
+
+
+def _entries_from_cached(raw_list: list) -> list[dict]:
+    """Кэш resolved.contacts (JSON из БД) → записи кнопки (kind/value/display)."""
+    out = []
+    for c in raw_list or []:
+        if isinstance(c, dict) and c.get("value"):
+            out.append({"kind": str(c.get("kind") or ""),
+                        "value": str(c.get("value") or ""),
+                        "display": str(c.get("display") or c.get("value") or "")})
+    return out
+
+
 async def fetch_contacts_for_job(job_id: int, services: Services) -> tuple[str, list[dict]]:
     """Ядро кнопки: возвращает (исход, контакты-словари).
 
     Исходы: "cached" / "ok" — контакты есть (кэш БД или свежий запрос);
     "empty" — сайт контактов не отдал; "noid" — вакансии нет в базе;
-    "pause:N" — флаг держит паузу ещё N мин; "quota" — лимит исчерпан;
-    "noauth" — cookie не задан; "restricted" — контакты недоступны;
+    "pause:N" — флаг/квота держит паузу ещё N мин; "quota" — лимит исчерпан;
+    "noauth" — cookie не задан; "nokey" — ключа Agent API нет (rest);
+    "off" — режим контактов выключен; "restricted" — контакты недоступны;
     "flag:N" — запрос словил флаг, пауза N мин поставлена; "fail" — сбой.
     """
     db, mon, client = services.db, services.monitor, services.client
@@ -470,6 +547,13 @@ async def fetch_contacts_for_job(job_id: int, services: Services) -> tuple[str, 
     if cached:
         return "cached", cached
 
+    # rest-эпоха: вакансия официального API — reveal по числовому id
+    rest = getattr(services, "rest", None)
+    if rest is not None and int(job.get("vacancy_id") or 0) > 0 \
+            and (job.get("source") or "") == "hirify_rest":
+        return await _rest_fetch_contacts(job, rest, mon, db)
+
+    # cookie-путь (аварийный): как раньше
     left = mon.automation_left_sec
     if left > 0:
         return f"pause:{left / 60:.0f}", []
@@ -546,11 +630,15 @@ async def on_contacts_button(cb: CallbackQuery, services: Services):
     if outcome == "noid":
         await cb.answer("Вакансия уже не найдена в базе", show_alert=True)
     elif outcome.startswith("pause:"):
-        await cb.answer(f"hirify временно ограничил просмотры (≈{outcome.split(':', 1)[1]} мин) — попробуйте позже", show_alert=True)
+        await cb.answer(f"Лимит hirify исчерпан — пауза ≈{outcome.split(':', 1)[1]} мин, попробуйте позже", show_alert=True)
     elif outcome == "quota":
         await cb.answer("Лимит просмотров на час исчерпан — попробуйте позже", show_alert=True)
     elif outcome == "noauth":
         await cb.answer("Cookie не задан — контакты недоступны (см. /help)", show_alert=True)
+    elif outcome == "nokey":
+        await cb.answer("Контакты доступны только с ключом API — откройте вакансию кнопкой на карточке", show_alert=True)
+    elif outcome == "off":
+        await cb.answer("Доставка контактов выключена — откройте вакансию на hirify", show_alert=True)
     elif outcome == "restricted":
         await cb.answer("Контакты этой вакансии недоступны (премиум/скрыто)", show_alert=True)
     elif outcome.startswith("flag:"):
@@ -608,8 +696,8 @@ async def _digest_reselect(
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
-    except Exception:  # noqa: BLE001 — сообщение могли удалить: тост всё скажет
-        pass
+    except Exception as e:  # noqa: BLE001 — сообщение могли удалить: тост всё скажет
+        log.debug("best-effort действие не удалось — сообщение могли удалить: тост всё скажет: %s", e)
 
 
 @router.callback_query(F.data.startswith("dgt:"))
@@ -659,8 +747,8 @@ async def on_digest_compose(cb: CallbackQuery, services: Services):
     if cb.message is not None:
         try:
             await cb.message.edit_text("✅ Дайджест отправлен — см. сообщение ниже", parse_mode="HTML")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("best-effort действие не удалось: %s", e)
     await cb.answer()
 
 
@@ -685,8 +773,8 @@ async def on_digest_cancel(cb: CallbackQuery, services: Services):
         sessions.drop(cb.message.chat.id)
         try:
             await cb.message.edit_text("Дайджест отменён — /digest начать заново", parse_mode="HTML")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("best-effort действие не удалось: %s", e)
     await cb.answer()
 
 
@@ -734,8 +822,8 @@ async def _strip_panel_keyboard(cb: CallbackQuery) -> None:
     if cb.message:
         try:
             await cb.message.edit_reply_markup(reply_markup=None)
-        except Exception:  # noqa: BLE001 — уже без кнопок / сообщение удалено
-            pass
+        except Exception as e:  # noqa: BLE001 — уже без кнопок / сообщение удалено
+            log.debug("best-effort действие не удалось — уже без кнопок / сообщение удалено: %s", e)
 
 
 @router.callback_query(F.data.startswith("mod:"))
@@ -839,8 +927,8 @@ async def _mod_done(cb: CallbackQuery, text: str, services: Services, markup=Non
         return
     try:
         await cb.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log.debug("best-effort действие не удалось: %s", e)
 
 
 @router.message(Command("pending"))
@@ -880,8 +968,8 @@ async def _is_admin_guard(message: Message, services: Services) -> bool:
     if not _is_admin(services.cfg, message):
         try:
             await message.answer("🔒 Команда доступна только администратору бота.")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("best-effort действие не удалось: %s", e)
         return False
     return True
 
@@ -1025,8 +1113,20 @@ async def cmd_unsub(message: Message, services: Services):
 async def cmd_setcookie(message: Message, command: CommandObject, services: Services):
     """Обновление cookie прямо в чате. Строка не сохраняется в логах.
     Только администратор (см. _ensure_admin): чужой cookie подменит сессию
-    и рассылка пойдёт из-под чужого аккаунта."""
+    и рассылка пойдёт из-под чужого аккаунта.
+
+    В режиме rest СКРЫТО: cookie-путь — аварийный, при официальном API
+    команда не нужна (и из меню убрана). Включить cookie-путь можно
+    env-ом HIRIFY_SOURCE_MODE=cookie."""
     if not await _ensure_admin(message, services):
+        return
+    if services.cfg.hirify_source_mode == "rest":
+        await message.answer(
+            "🛠 Бот работает на официальном REST/Agent API — cookie не нужен.\n"
+            "Если нужно аварийное переключение на старый путь: задайте "
+            "<code>HIRIFY_SOURCE_MODE=cookie</code> в окружении.",
+            parse_mode="HTML",
+        )
         return
     raw = (command.args or "").strip()
     if not raw or "=" not in raw or len(raw) < 20:
@@ -1043,8 +1143,8 @@ async def cmd_setcookie(message: Message, command: CommandObject, services: Serv
     services.db.set_setting("hirify_cookie", raw)
     try:
         await message.delete()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        log.debug("best-effort действие не удалось: %s", e)
     # В режиме GitHub Actions БД коммитится в (публичный) репозиторий: cookie из неё
     # вычищается перед коммитом, поэтому живёт он только в секретах репозитория
     if services.cfg.run_max_minutes > 0:
@@ -1129,6 +1229,6 @@ async def on_error(event: ErrorEvent):
     if message is not None:
         try:
             await message.answer(texts.ERROR_TEXT)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("best-effort действие не удалось: %s", e)
     return True

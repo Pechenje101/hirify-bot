@@ -15,12 +15,19 @@ from .hirify import (
     HirifyAutomationError, HirifyAuthError, HirifyClient, HirifyError,
     HirifyNotFound, HirifyRestrictedError,
 )
+from .hirify_rest import (
+    HirifyApiError, HirifyAuthError as RestAuthError, HirifyQuotaError,
+    HirifyRestClient,
+)
 from .parsing import (
     CRYPTO_RE, INDUSTRY_RE, NON_REMOTE_RE, _api_contacts, dedup_hash,
     parse_job_page, vacancy_from_api, vacancy_from_feed_item,
+    vacancy_from_rest_detail,
 )
 from .reports import maybe_scheduled
+from .resolver import cached_as_json, contacts_from_cached, resolve_contacts
 from .sender import VacancySender
+from .sources.hirify_rest import HirifyRestSource
 from .textparse import looks_like_vacancy, parse_vacancy_text
 
 log = logging.getLogger("hirify.monitor")
@@ -68,11 +75,20 @@ def _msk_hour(ts: float | None = None) -> int:
 
 
 class Monitor:
-    def __init__(self, client: HirifyClient, db: Database, sender: VacancySender, config):
+    def __init__(self, client: HirifyClient, db: Database, sender: VacancySender, config,
+                 rest_client: HirifyRestClient | None = None):
         self.cfg = config
         self.client = client
         self.db = db
         self.sender = sender
+        # rest-эпоха: официальный клиент (создаётся снаружи — общий с кнопкой
+        # контактов; здесь — ленивое создание для тестов/совместимости)
+        self.rest: HirifyRestClient | None = rest_client
+        self._rest_owned = rest_client is None  # сами создали — сами закрываем
+        self._rest_source: HirifyRestSource | None = None
+        self._rest_key_warned = False
+        # пауза квот официального API (429/quota_exhausted) — в БД, переживает раны
+        self._quota_until = self._load_ts("hirify_quota_until")
         self._last_cookie_warn = 0.0
         self._last_automation_warn = 0.0
         # прошлый проход фида — из БД (переживает эстафету ранов): от него
@@ -118,6 +134,244 @@ class Monitor:
     def automation_left_sec(self) -> float:
         """Сколько ещё держится пауза после флага автоматизации (для /status и /fresh)."""
         return max(0.0, self._automation_until - time.time())
+
+    # ------------------------------------------------- rest-эпоха (официальный API)
+
+    def _ensure_rest(self) -> HirifyRestClient:
+        """Ленивая инициализация клиента (если не передали снаружи)."""
+        if self.rest is None:
+            self.rest = HirifyRestClient(self.cfg)
+            self._rest_owned = True
+        return self.rest
+
+    @property
+    def rest_source(self) -> HirifyRestSource:
+        """Источник вакансий официального API (лениво, один на монитор)."""
+        if self._rest_source is None:
+            self._rest_source = HirifyRestSource(self.cfg, self._ensure_rest(), self.db)
+        return self._rest_source
+
+    @property
+    def quota_left_sec(self) -> float:
+        """Остаток паузы квот официального API (для /status и кнопки)."""
+        return max(0.0, self._quota_until - time.time())
+
+    def _quota_paused(self) -> bool:
+        return self._quota_until > time.time()
+
+    def rest_quota_pause(self, e: HirifyQuotaError) -> float:
+        """Квота исчерпана: пауза до reset_at/Retry-After, ОДНА строка лога,
+        флаг в БД (переживает замещение ранов), БЕЗ ретраев в цикле —
+        доставка карточек продолжается без контактов. Возврат — unix-время конца."""
+        until = time.time() + max(float(e.retry_after or 0.0), 60.0)
+        try:  # reset_at из /me точнее заголовка — если /me уже спрашивали
+            reset = self._ensure_rest().reset_at()
+        except Exception:  # noqa: BLE001 — кэша /me может не быть
+            reset = None
+        if reset and reset > time.time():
+            until = reset
+        self._quota_until = until
+        self.db.set_setting("hirify_quota_until", str(int(until)))
+        log.warning(
+            "Квота hirify исчерпана (%s) — Agent API на паузе до %s UTC; "
+            "доставка продолжается, контакты — кнопкой/резолвом",
+            e.code, datetime.fromtimestamp(until, tz=timezone.utc).strftime("%d.%m %H:%M"),
+        )
+        return until
+
+    def _warn_rest_key(self, e: RestAuthError) -> None:
+        """Ключ не принимается: одно предупреждение за ран (не спамим каждый проход)."""
+        if self._rest_key_warned:
+            return
+        self._rest_key_warned = True
+        log.error("Ключ hirify Agent API не принимается (%s) — проверьте HIRIFY_AGENT_KEY; "
+                  "работаю без reveal (контакты — резолв/кнопка)", e.code)
+        self._fire_and_forget_text(
+            self._ops_recipients(self.db.subscriber_settings()),
+            "⚠️ Ключ hirify Agent API не принимается — контакты доступны только "
+            "через резолв. Проверьте <code>HIRIFY_AGENT_KEY</code> (hirify.me/mcp-api).",
+        )
+
+    async def _rest_pass_begin(self) -> None:
+        """Начало rest-прохода: ОДИН /me (лимиты/остатки/квоты). Квота уже
+        исчерпана на сервере — пауза до reset_at сразу. Строка расхода
+        логируется в КОНЦЕ прохода (poll_once) — с учётом этого прохода."""
+        if not self.cfg.hirify_agent_key:
+            return  # деградированный режим: предупреждение уже было на старте
+        try:
+            await asyncio.to_thread(self._ensure_rest().account)
+        except RestAuthError as e:
+            self._warn_rest_key(e)
+        except HirifyQuotaError as e:
+            self.rest_quota_pause(e)
+        except HirifyApiError as e:
+            log.warning("/me не ответил (%s) — расход считаю по локальным счётчикам", e.code)
+
+    def _rest_pass_end_log(self) -> None:
+        """КОНЕЦ rest-прохода: ОДНА строка расхода за сутки —
+        requests=N/4500 reveal=M (+остаток из /me, если известен)."""
+        if not self.cfg.hirify_agent_key:
+            return
+        line = self._ensure_rest().spend_line()
+        try:
+            remaining = self._ensure_rest().remaining()
+        except Exception:  # noqa: BLE001 — остаток не критичен
+            remaining = None
+        if remaining is not None:
+            line += f", по /me осталось {remaining}"
+        log.info("hirify API сутки: %s", line)
+
+    def _channel_client(self) -> ChannelClient:
+        """Анонимный читатель t.me/s/<канал> — общий для ТГ-источников и резолва."""
+        if self._channels is None:
+            self._channels = ChannelClient(self.cfg)
+        return self._channels
+
+    async def _collect_rest_feed(self, feed) -> list:
+        """(1-rest) один раздел каталога через официальный API: свежие
+        ПОЛНЫЕ вакансии (листинг → дедуп → detail; reveal здесь нет)."""
+        since = None
+        if self.cfg.fresh_window_min > 0:
+            since = datetime.fromtimestamp(self._fresh_threshold_ts(), tz=timezone.utc)
+        try:
+            details = await self.rest_source.fetch_new(since, feed)
+        except HirifyQuotaError as e:
+            self.rest_quota_pause(e)
+            return []
+        except RestAuthError as e:
+            self._warn_rest_key(e)
+            return []
+        except Exception as e:  # noqa: BLE001 — раздел упал — другие живут
+            log.error("Раздел «%s» через REST не прочитан: %s", feed.key, e)
+            return []
+        out = []
+        for d in details:
+            card = d.card
+            out.append((card.vacancy_id, card.short_slug, card.public_url, feed,
+                        card.raw, d))
+        return out
+
+    async def _process_rest_job(self, job_id: int, slug: str, url: str, feed, item: dict,
+                                detail, subscribers: list[dict], stats: dict) -> bool:
+        """(3-rest) вакансия официального API: префильтр → адресаты →
+        «контактов нет вовсе» → строгие фильтры → контакты (кэш → reveal →
+        резолв) → доставка. Контактов нет — карточка с кнопкой (reveal по
+        нажатию или ссылка на публичную страницу в деградированном режиме)."""
+        self.db.add_job(job_id, slug, url, source="hirify_rest", vacancy_id=job_id)
+        stats["total"] += 1
+        if detail is None:  # источник не смог открыть карточку — ретрай следующим проходом
+            self.db.mark_job(job_id, "fetch_failed")
+            stats["fetch_failed"] += 1
+            return False
+
+        # дешёвый префильтр по элементу каталога (без затрат бюджета)
+        reason = self._prefilter_reason(item, feed)
+        if reason:
+            self.db.mark_job(job_id, reason)
+            stats["filtered"] += 1
+            log.debug("job %d: префильтр фида → %s (без доставки)", job_id, reason)
+            return False
+
+        recipients = self._recipients_for_key(feed.key, subscribers)
+        if not recipients:
+            self.db.mark_job(job_id, "sent")
+            stats["no_audience"] += 1
+            return False
+
+        v = vacancy_from_rest_detail(detail, feed)
+
+        # КОНТАКТОВ НЕТ ВООБЩЕ (contacts_type пуст): reveal не тратим,
+        # карточка «некуда откликаться» не нужна — как у TG-постов без контакта
+        if not detail.has_contacts:
+            self.db.update_job_parsed(job_id, title=v.title, company=v.company, salary=v.salary)
+            self.db.mark_job(job_id, "skipped_no_contact")
+            stats["skipped"] += 1
+            log.debug("job %d: contacts_type пуст — контактов нет, пропускаю", job_id)
+            return False
+
+        skip = self._strict_filter_reason(v, feed)
+        if skip:
+            self.db.mark_job(job_id, skip)
+            stats["filtered"] += 1
+            log.debug("job %d: строгий фильтр → %s", job_id, skip)
+            return False
+
+        contacts = await self._rest_contacts(job_id, detail, stats)
+        if contacts:
+            v.contacts = contacts
+            self.db.update_job_parsed(
+                job_id, title=v.title, company=v.company, salary=v.salary,
+                tg_contacts=self._tg_contacts_json(v),
+            )
+            log.info("job %d: контакты получены (%d) — карточка с «Написать рекрутеру»",
+                     job_id, len(contacts))
+        else:
+            v.contacts_by_button = True
+            v.reveal_available = bool(self.cfg.hirify_agent_key) \
+                and self.cfg.effective_contacts_mode != "off"
+            self.db.update_job_parsed(job_id, title=v.title, company=v.company, salary=v.salary)
+            stats["button"] += 1
+            log.info("job %d: контакты не получены — карточка с кнопкой (%s)", job_id,
+                     "reveal по нажатию" if v.reveal_available else "открыть на hirify")
+        await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между вакансиями
+        await self._deliver_vacancy(job_id, v, recipients, stats)
+        return False
+
+    async def _rest_contacts(self, job_id: int, detail, stats: dict) -> list:
+        """(3-rest·контакты) порядок T4: кэш resolved → reveal (режим reveal,
+        ключ есть, квота не на паузе) → резолв в исходный ТГ-пост → пусто.
+        Пустой результат — не ошибка: карточка уйдёт с кнопкой."""
+        mode = self.cfg.effective_contacts_mode
+        if mode == "off":
+            return []
+        vid = detail.card.vacancy_id
+        # повторный reveal одного vacancy_id — НИКОГДА: сначала кэш
+        cached = self.db.get_resolved(vid)
+        if cached and cached.get("contacts"):
+            log.debug("job %d: контакты из кэша (%s)", job_id, cached.get("source"))
+            stats["prefetch"] += 1  # контакт приделан до доставки — без сети
+            return contacts_from_cached(cached["contacts"])
+
+        contacts: list = []
+        if mode == "reveal" and not self._quota_paused():
+            try:
+                found = await asyncio.to_thread(self._ensure_rest().reveal, vid)
+            except HirifyQuotaError as e:
+                self.rest_quota_pause(e)
+                return []  # пауза до reset_at, НЕ ретраить в цикле
+            except RestAuthError as e:
+                self._warn_rest_key(e)
+                # ключ не работает — ниже резолв (он без ключа)
+            except HirifyApiError as e:
+                log.warning("job %d: reveal не удался (%s) — пробую резолв", job_id, e.code)
+            else:
+                if found:
+                    contacts = [c.as_tg() for c in found]
+                    self.db.save_resolved(vid, detail.card.slug,
+                                          cached_as_json(contacts), "reveal", 1.0)
+                    stats["prefetch"] += 1
+                    return contacts
+                log.info("job %d: reveal вернул пусто — пробую резолв", job_id)
+
+        resolved, score = await self._resolve_contacts_rest(detail)
+        if resolved:
+            self.db.save_resolved(vid, detail.card.slug,
+                                  cached_as_json(resolved), "resolve", score)
+            stats["prefetch"] += 1
+            return resolved
+        return []
+
+    async def _resolve_contacts_rest(self, detail) -> tuple[list, float]:
+        """Резолв контакта в исходном Telegram-посте (без ключа): отпечаток
+        вокруг %contact_placeholder% + заголовок, поиск в application_channel
+        и запасных каналах (анонимно, t.me/s/)."""
+        if not (detail.application_channel or self.cfg.contacts_resolve_channels):
+            return [], 0.0
+        try:
+            return await resolve_contacts(detail, self.cfg, self._channel_client())
+        except Exception as e:  # noqa: BLE001 — резолв не должен ронять доставку
+            log.warning("Резолв контактов не удался: %s", e)
+            return [], 0.0
 
     # --------------------------------------------- кнопка «Показать контакты»
 
@@ -289,10 +543,15 @@ class Monitor:
         self._wake.set()  # разбудить сон, чтобы цикл завершился сразу
 
     async def aclose(self) -> None:
-        """Закрыть сессию каналов (вызывает main при остановке бота)."""
+        """Закрыть сессии: ТГ-каналы и rest-клиент, созданный монитором
+        (клиент, переданный снаружи, закрывает владелец — main.py)."""
         if self._channels is not None:
             await self._channels.close()
             self._channels = None
+        if self._rest_owned and self.rest is not None:
+            self.rest.close()
+            self.rest = None
+            self._rest_owned = False
 
     @staticmethod
     def _new_stats() -> dict:
@@ -344,6 +603,13 @@ class Monitor:
             self._last_poll_ts = time.time()
             # в БД: следующий ран эстафеты продолжит отсчёт свежести с того же места
             self.db.set_setting("last_poll_ts", str(int(self._last_poll_ts)))
+            # строка расхода официального API — ровно одна на проход, в КОНЦЕ
+            # (учитывает reveal-ы этого прохода)
+            if self.cfg.hirify_source_mode == "rest":
+                try:
+                    self._rest_pass_end_log()
+                except Exception:  # noqa: BLE001 — лог не должен ронять цикл
+                    log.exception("Не удалось записать строку расхода rest-API")
             # «сняли флаг»-сообщение — только про СВЕЖЕИСТЕКШУЮ паузу, один раз
             self._pause_just_expired = False
 
@@ -358,6 +624,11 @@ class Monitor:
         stats = self._new_stats()
 
         pages = self._sweep_pages()
+
+        # rest-эпоха: один /me за проход + строка расхода (requests=N/4500
+        # reveal=M); квота исчерпана на сервере — пауза до reset_at сразу
+        if self.cfg.hirify_source_mode == "rest":
+            await self._rest_pass_begin()
 
         links = await self._collect_links(pages, stats)
         if links is None:  # флаг автоматизации прилетел уже на запросе фида
@@ -381,7 +652,7 @@ class Monitor:
         tg_rows = [row for row in fresh if getattr(row[3], "source", "hirify") == "tg"]
         hy_rows = [row for row in fresh if getattr(row[3], "source", "hirify") != "tg"]
         paused = time.time() < self._automation_until
-        if paused:
+        if paused and self.cfg.hirify_source_mode != "rest":
             log.info("Пауза после флага автоматизации (ещё %.0f мин) — вакансии hirify только через публичные страницы, auth не трогаем",
                      self.automation_left_sec / 60)
             stats["automation_pause"] = True
@@ -390,14 +661,14 @@ class Monitor:
         log.info("[%s] новых вакансий: %d (лимит %d, источники: %s)", source, len(fresh), max_jobs,
                  ", ".join(f.key for f in self.cfg.feeds))
 
-        for job_id, slug, url, feed, item in fresh:
+        for job_id, slug, url, feed, item, detail in fresh:
             # пост ТГ-канала: отдельный конвейер (детектор вакансии →
             # parse_vacancy_text → карточки), hirify-API не трогаем вовсе
             if getattr(feed, "source", "hirify") == "tg":
                 await self._process_channel_post(job_id, slug, url, feed, item, stats, subscribers)
                 continue
             if await self._process_hirify_job(
-                job_id, slug, url, feed, item, subscribers, paused, len(fresh), stats,
+                job_id, slug, url, feed, item, detail, subscribers, paused, len(fresh), stats,
             ):
                 break  # квота/флаг — остаток пачки доберёт следующий проход
         return stats
@@ -435,17 +706,20 @@ class Monitor:
         return pages
 
     async def _collect_links(self, pages: int, stats: dict) -> Optional[list]:
-        """(1) источники: фид каждого раздела hirify — из JSON-API АНОНИМНО
-        (cookie не тратим: круглосуточный поллинг не должен накрывать
-        аккаунт): только вакансии с прямыми TG-контактами, серверная
-        фильтрация; ТГ-каналы — анонимное веб-превью t.me/s/<имя>
-        (одна страница последних постов; «метла» глубины каналов не
-        касается: свежесть постов ограничена окном FRESH_WINDOW_MIN).
+        """(1) источники: ОФИЦИАЛЬНЫЙ REST API (режим rest) или cookie-фид
+        (аварийный путь): только свежие ПОЛНЫЕ вакансии; ТГ-каналы —
+        анонимное веб-превью t.me/s/<имя> (одна страница последних постов;
+        «метла» глубины каналов не касается: свежесть постов ограничена
+        окном FRESH_WINDOW_MIN).
 
-        None — сайт пометил автоматизацию уже на запросе ФИДА: пауза
-        поставлена (см. _register_automation), проход останавливаем.
+        None — сайт пометил автоматизацию уже на запросе ФИДА (cookie-путь):
+        пауза поставлена (см. _register_automation), проход останавливаем.
+
+        Форма строки: (job_id, slug, url, feed, item, detail) — detail
+        (VacancyDetail) заполнен только в rest-режиме, у ТГ-постов — None.
         """
-        links: list[tuple[int, str, str, object, dict]] = []  # (job_id, slug, url, feed, item)
+        links: list[tuple[int, str, str, object, dict, object]] = []
+        rest_mode = self.cfg.hirify_source_mode == "rest"
         for feed in self.cfg.feeds:
             if getattr(feed, "source", "hirify") == "tg":
                 posts = await self._fetch_channel_posts(feed)
@@ -458,9 +732,13 @@ class Monitor:
                         channel_job_id(name, mid),
                         f"{feed.key}-{mid}",
                         f"https://t.me/{name}/{mid}",
-                        feed, it,
+                        feed, it, None,
                     ))
                 await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между каналами
+                continue
+            if rest_mode:
+                links.extend(await self._collect_rest_feed(feed))
+                await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между разделами
                 continue
             for page in range(1, max(1, pages) + 1):
                 try:
@@ -486,7 +764,7 @@ class Monitor:
                         continue
                     full_slug = str(it.get("slug") or "")
                     short_slug = full_slug.split("-", 1)[1] if "-" in full_slug else full_slug
-                    links.append((job_id, short_slug, f"{self.cfg.hirify_base}/jobs/{full_slug}", feed, it))
+                    links.append((job_id, short_slug, f"{self.cfg.hirify_base}/jobs/{full_slug}", feed, it, None))
                 if len(items) < 15:  # в странице фида 15 вакансий — дальше пусто
                     break
         return links
@@ -506,7 +784,7 @@ class Monitor:
                 continue
             seen_in_run.add(row[0])
             unique.append(row)
-        known = self.db.known_job_ids([job_id for job_id, _, _, _, _ in unique])
+        known = self.db.known_job_ids([row[0] for row in unique])
         return [row for row in unique if row[0] not in known]
 
     def _apply_freshness(self, fresh: list, stats: dict) -> list:
@@ -540,16 +818,22 @@ class Monitor:
         return kept
 
     async def _process_hirify_job(
-        self, job_id: int, slug: str, url: str, feed, item: dict,
+        self, job_id: int, slug: str, url: str, feed, item: dict, detail,
         subscribers: list[dict], paused: bool, jobs_in_run: int, stats: dict,
     ) -> bool:
-        """(3) один элемент фида hirify: префильтр → адресаты → анонимный
-        путь (публичная страница) → кнопочный режим или auth-конвейер.
+        """(3) один элемент фида hirify. Режим rest — свой конвейер
+        (_process_rest_job); cookie-путь (аварийный) — прежний: префильтр →
+        адресаты → анонимный путь (публичная страница) → кнопочный режим
+        или auth-конвейер.
 
         Возврат True — остановить проход (квота аккаунта исчерпана или
         сайт пометил автоматизацию): остальные вакансии останутся 'new'
         и доберутся следующим проходом.
         """
+        if self.cfg.hirify_source_mode == "rest":
+            return await self._process_rest_job(
+                job_id, slug, url, feed, item, detail, subscribers, stats)
+
         self.db.add_job(job_id, slug, url)
         stats["total"] += 1
         full_slug = f"{job_id}-{slug}"
@@ -886,8 +1170,13 @@ class Monitor:
         ловятся. Отпечаток — нормализованные заголовок+компания (нет её —
         заголовок+контакт). Копия уже доставленной вакансии помечается
         skipped_duplicate: до подписчиков и в очередь канала не идёт.
+
+        rest-эпоха: у вакансий официального API готовый отпечаток
+        (company+title+work_format+cities, v.dedup_key) — он же используется
+        источником ДО detail: одинаковые ключи = дубли ловятся и на листинге,
+        и на доставке.
         """
-        h = dedup_hash(v)
+        h = v.dedup_key or dedup_hash(v)
         if h:
             self.db.set_dedup_hash(job_id, h)
             dup = self.db.duplicate_of(h, job_id)
@@ -1236,8 +1525,8 @@ class Monitor:
             for chat_id in recipients[:1]:
                 try:
                     await self.sender.send_text(chat_id, html)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    log.debug("best-effort действие не удалось: %s", e)
 
         try:
             loop = asyncio.get_running_loop()

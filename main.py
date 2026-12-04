@@ -18,6 +18,7 @@ from app import handlers
 from app.config import load_config
 from app.db import Database
 from app.hirify import HirifyClient
+from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
 from app.sender import VacancySender
 from app.services import Services
@@ -42,12 +43,39 @@ BOT_COMMANDS = [
 ]
 
 
+def visible_commands(cfg) -> list[BotCommand]:
+    """Меню команд: /setcookie скрыт в режиме rest (cookie-путь — аварийный
+    и не используется, команда только путает)."""
+    if cfg.hirify_source_mode == "rest":
+        return [c for c in BOT_COMMANDS if c.command != "setcookie"]
+    return BOT_COMMANDS
+
+
 def setup_logging(cfg) -> None:
     fmt = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
     logging.basicConfig(level=getattr(logging, cfg.log_level.upper(), logging.INFO), format=fmt)
     # чуть тише шумные логгеры
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def log_startup_mode(cfg, has_cookie: bool = False) -> None:
+    """Стартовая строка режима — ровно ОДНА ошибка в деградированном режиме
+    (бот жив: публичный слой без ключа, контакты — резолвом, кнопка на hirify)."""
+    if cfg.hirify_source_mode != "rest":
+        log.info("Бот запущен (АВАРИЙНЫЙ cookie-путь). Cookie: %s",
+                 "есть" if has_cookie else "нет (см. /help)")
+        if not has_cookie:
+            log.warning("HIRIFY_COOKIE пуст: без авторизации на hirify.me контакты не видны!")
+        return
+    mode = cfg.effective_contacts_mode
+    if cfg.hirify_agent_key:
+        log.info("Бот запущен. Источник: официальный REST/Agent API; режим контактов: %s", mode)
+        return
+    log.error(
+        "HIRIFY_AGENT_KEY не задан — деградированный режим: вакансии и тексты "
+        "из публичного REST API, контакты — только резолвом в исходный пост; "
+        "кнопка карточки ведёт на hirify.me/jobs/{slug}")
 
 
 async def run() -> None:
@@ -67,27 +95,32 @@ async def run() -> None:
     db = Database(cfg.db_path)
     client = HirifyClient(cfg)
     sender = VacancySender(bot, cfg)
-    monitor = Monitor(client, db, sender, cfg)
+    # rest-эпоха: официальный клиент ОДИН на процесс — общий для монитора и
+    # кнопки «Показать контакты» (общий суточный счётчик и кэш /me)
+    rest = HirifyRestClient(cfg) if cfg.hirify_source_mode == "rest" else None
+    monitor = Monitor(client, db, sender, cfg, rest_client=rest)
 
-    # cookie из /setcookie живёт в БД и переживает перезапуск
-    saved_cookie = db.get_setting("hirify_cookie", "")
-    if saved_cookie:
-        client.set_cookie(saved_cookie)
+    # cookie из /setcookie живёт в БД и переживает перезапуск — ТОЛЬКО в
+    # аварийном cookie-режиме (в rest он не читается и не нужен)
+    if cfg.hirify_source_mode != "rest":
+        saved_cookie = db.get_setting("hirify_cookie", "")
+        if saved_cookie:
+            client.set_cookie(saved_cookie)
 
-    services = Services(cfg=cfg, db=db, client=client, sender=sender, monitor=monitor)
+    services = Services(cfg=cfg, db=db, client=client, sender=sender,
+                        monitor=monitor, rest=rest)
     dp["services"] = services  # инжектится в хендлеры по имени аргумента `services`
     dp.include_router(handlers.router)
 
     await client.open()
     try:
-        await bot.set_my_commands(BOT_COMMANDS)
+        await bot.set_my_commands(visible_commands(cfg))
     except Exception as e:  # noqa: BLE001
         log.warning("Не удалось установить меню команд: %s", e)
     # фоновый мониторинг + приём команд
     monitor_task = asyncio.create_task(monitor.run_forever())
-    log.info("Бот запущен. Cookie: %s", "есть" if client.has_cookie else "нет (см. /help)")
-    if not client.has_cookie:
-        log.warning("HIRIFY_COOKIE пуст: без авторизации на hirify.me контакты не видны!")
+    # старт-строка режима (rest/cookie, ключ, деградация — одной строкой)
+    log_startup_mode(cfg, client.has_cookie)
 
     polling_task = asyncio.create_task(
         # drop_pending_updates=False в режиме Actions: команды, присланные
@@ -121,7 +154,9 @@ async def run() -> None:
         except asyncio.CancelledError:
             pass
         await client.close()
-        await monitor.aclose()  # сессия ТГ-каналов
+        await monitor.aclose()  # сессии ТГ-каналов и rest-клиента
+        if rest is not None:
+            rest.close()
         db.close()
         await bot.session.close()
 

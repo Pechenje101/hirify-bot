@@ -36,7 +36,10 @@ from typing import Any, Optional
 
 import httpx
 
-from .parsing import TGContact, _salary_from_api
+from .parsing import TGContact, _salary_from_api, join_names
+
+# синоним для старых импортов (источник/тесты)
+_join_names = join_names
 
 log = logging.getLogger("hirify.rest")
 
@@ -137,8 +140,8 @@ class VacancyCard:
             company=str(raw.get("company_title") or ""),
             tldr=str(raw.get("tldr") or ""),
             remote_type=str(raw.get("remote_type") or ""),
-            work_format=_join_names(raw.get("work_format")),
-            grades=_join_names(raw.get("grades")),
+            work_format=join_names(raw.get("work_format")),
+            grades=join_names(raw.get("grades")),
             salary=_salary_from_api(raw.get("salary")),
             source=str(raw.get("source") or ""),
             contacts_type=str(raw.get("contacts_type") or ""),
@@ -197,24 +200,7 @@ class VacancyDetail:
         return bool(self.contacts_type)
 
 
-def _join_names(value: Any) -> str:
-    """['remote'] | [{'name':'Middle'}] | 'remote' → строка через запятую."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (list, tuple)):
-        parts = []
-        for v in value:
-            if isinstance(v, dict):
-                name = v.get("name") or v.get("title")
-                if name:
-                    parts.append(str(name))
-            elif v is not None and str(v).strip():
-                parts.append(str(v))
-        return ", ".join(parts)
-    return str(value)
-
+# join_names живёт в parsing.py (общий помощник полей сайта)
 
 # ---------------------------------------------------------------- исключения
 

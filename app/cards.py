@@ -458,10 +458,18 @@ def inline_keyboard(v: Vacancy):
         ])
     elif getattr(v, "contacts_by_button", False):
         # КНОПОЧНЫЙ режим: контакт анонимно не виден — человек получит его
-        # одним нажатием (1 auth-запрос от живого интереса, не пачкой)
-        buttons.append([
-            InlineKeyboardButton(text="👤 Показать контакты", callback_data=f"cnt:{v.job_id}")
-        ])
+        # одним нажатием (1 auth-запрос от живого интереса, не пачкой).
+        # rest-эпоха: reveal реален (ключ есть, режим контактов != off) —
+        # кнопка-callback; в деградированном режиме (ключа нет) reveal
+        # невозможен — честная кнопка-ССЫЛКА на публичную страницу вакансии.
+        if getattr(v, "reveal_available", False):
+            buttons.append([
+                InlineKeyboardButton(text="👤 Показать контакты", callback_data=f"cnt:{v.job_id}")
+            ])
+        elif getattr(v, "url", ""):
+            buttons.append([
+                InlineKeyboardButton(text="🔎 Открыть на hirify", url=v.url)
+            ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 

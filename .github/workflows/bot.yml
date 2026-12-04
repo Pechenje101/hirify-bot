@@ -77,16 +77,30 @@ jobs:
       - name: Запуск бота (до 330 минут)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          # ── hirify: официальный REST/Agent API (миграция с cookie) ──────
+          # Ключ агента (https://hirify.me/mcp-api, входит в Hirify Plus).
+          # ТОЛЬКО в секретах репозитория (секрет HIRIFY_AGENT_KEY), никогда
+          # в коде и никогда в БД. Пусто/нет секрета — деградированный режим:
+          # бот работает на публичном слое, контакты — резолвом, кнопка
+          # карточки ведёт на hirify.me/jobs/{slug}.
+          HIRIFY_AGENT_KEY: ${{ secrets.HIRIFY_AGENT_KEY }}
+          # Источник: rest (официальный API, дефолт) | cookie (аварийный
+          # путь скрейпинга — живёт в коде, /setcookie скрыт в rest)
+          HIRIFY_SOURCE_MODE: 'rest'
+          # Контакты: reveal (POST /api/agent/vacancies/{id}/reveal перед
+          # доставкой; без ключа автоматически падает до resolve) | resolve
+          # (резолв в исходный ТГ-пост по отпечатку) | off (без контактов)
+          CONTACTS_MODE: 'reveal'
+          # Глубина листинга каталога: 1..3 (анти-скрейпинг hirify: глубже
+          # 3 страниц без узкого фильтра — ошибка конфигурации)
+          HIRIFY_LIST_PAGES: '2'
+          # Локальный суточной бюджет запросов API (лимит аккаунта 5000,
+          # локальный запас 4500); reveal-квота — только из /api/agent/me
+          HIRIFY_DAILY_BUDGET: '4500'
+          # Cookie легаси-пути: читается ТОЛЬКО в режиме cookie (HIRIFY_SOURCE_MODE=cookie)
           HIRIFY_COOKIE: ${{ secrets.HIRIFY_COOKIE }}
           # критичные команды (/setcookie, /pause, /resume) — только владелец
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
-          # Режим контактов (решение владельца 15.11: вернуть сайт под защитой):
-          # "button" — карточка сразу из анонимных данных + контакт по кнопке
-          # «Показать контакты». Ровно один auth-запрос от живого интереса
-          # вместо пачки авто-просмотров — именно пачки сайт и помечал
-          # automation_detected (3 флага, эскалация до 480 мин; память
-          # эскалации 48 ч).
-          CONTACTS_MODE: 'button'
           RUN_MAX_MINUTES: '330'
           DROP_PENDING_UPDATES: '0'
           INDUSTRY_STRICT: '1'
