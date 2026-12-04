@@ -448,19 +448,36 @@ def test_keyboard_main_button_is_primary_style():
 
 
 def test_keyboard_contacts_by_button_fallback():
-    """Кнопочный режим (контакта нет): единственная кнопка — «Показать
-    контакты» с callback cnt:<job_id> (контакт даст 1 auth-запрос по нажатию)."""
+    """Кнопочный режим (контакта нет, reveal возможен): единственная кнопка —
+    «Показать контакты» с callback cnt:<job_id> (контакт даст 1 запрос по нажатию)."""
     from app.parsing import Vacancy
 
     v = Vacancy(job_id=777, slug="x", url="https://hirify.me/jobs/777-x")
     v.contacts_by_button = True
+    v.reveal_available = True
     kb = inline_keyboard(v)
     flat = [b for row in kb.inline_keyboard for b in row]
     assert len(flat) == 1
     btn = flat[0]
     assert "Показать контакты" in (btn.text or "")
     assert btn.callback_data == "cnt:777"
-    assert btn.url is None and btn.copy_text is None
+
+
+def test_keyboard_degraded_mode_links_to_public_page():
+    """Деградированный режим (ключа нет): reveal невозможен — честная
+    кнопка-ССЫЛКА на публичную страницу hirify.me/jobs/{slug}."""
+    from app.parsing import Vacancy
+
+    v = Vacancy(job_id=778, slug="778-dev-x", url="https://hirify.me/jobs/778-dev-x")
+    v.contacts_by_button = True
+    v.reveal_available = False  # ключа нет / режим off
+    kb = inline_keyboard(v)
+    flat = [b for row in kb.inline_keyboard for b in row]
+    assert len(flat) == 1
+    btn = flat[0]
+    assert "Открыть на hirify" in (btn.text or "")
+    assert btn.url == "https://hirify.me/jobs/778-dev-x"
+    assert btn.callback_data is None
 
 
 def test_keyboard_no_button_for_autocard_without_contacts():

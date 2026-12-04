@@ -247,15 +247,15 @@ class HirifyClient:
             # решает только наш явный заголовок Cookie (или его отсутствие).
             try:
                 self._curl.cookies.clear()
-            except Exception:  # noqa: BLE001 - jar может быть уже пуст
-                pass
+            except Exception as e:  # noqa: BLE001 - jar может быть уже пуст
+                log.debug("best-effort действие не удалось — jar может быть уже пуст: %s", e)
         else:
             assert self._httpx is not None, "Клиент не открыт — вызовите open()"
             resp = await self._httpx.request(method, url, headers=headers)
             try:
                 self._httpx.cookies.jar.clear()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log.debug("best-effort действие не удалось: %s", e)
         return resp
 
     def _headers(self, auth: bool = False) -> dict:
