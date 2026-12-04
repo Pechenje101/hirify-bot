@@ -128,8 +128,9 @@ def make_monitor(monkeypatch_feeds: str = "remote") -> tuple[Monitor, FakeClient
     cfg.remote_strict = False
     cfg.crypto_strict = False
     cfg.industry_strict = False  # по умолчанию включён; в базовых тестах выключен
-    # ЛЕГАСИ-режим: старые тесты описывают авто-путь (данные+контакты сам);
-    # кнопочный режим (теперь дефолт) покрыт отдельными тестами ниже
+    # ЛЕГАСИ-режим (аварийный cookie-путь живёт в коде): старые тесты описывают
+    # авто-путь (данные+контакты сам); rest-путь покрыт test_source_rest.py
+    cfg.hirify_source_mode = "cookie"
     cfg.contacts_mode = "auto"
     # квоты аккаунта не должны мешать базовым тестам (много проходов подряд)
     cfg.auth_views_hour_max = 10**9
@@ -958,6 +959,7 @@ def test_automation_last_flag_derived_from_legacy_db():
     db.set_setting("automation_until", str(int(until)))   # без last_flag — legacy
 
     cfg = Config(bot_token="x")
+    cfg.hirify_source_mode = "cookie"
     cfg.auth_views_hour_max = 10**9
     cfg.auth_views_day_max = 10**9
     mon = Monitor(FakeClient(FEED_ITEMS, VACANCIES), db, FakeSender(), cfg)
@@ -1335,9 +1337,14 @@ def _make_button_monitor(landing_html: dict[str, str] | None = None,
     cfg.remote_strict = False
     cfg.crypto_strict = False
     cfg.industry_strict = False
+    # кнопочный режим — легаси cookie-путь (аварийный): в rest-мире его
+    # сменил CONTACTS_MODE=reveal, здесь проверяем, что старое поведение
+    # не сломано, пока путь живёт в коде
+    cfg.hirify_source_mode = "cookie"
+    cfg.contacts_mode = "button"
     cfg.auth_views_hour_max = 10**9
     cfg.auth_views_day_max = 10**9
-    assert cfg.contacts_mode == "button"  # дефолт
+    assert cfg.contacts_mode == "button"  # режим кнопочного конвейера
     client = FakeClient(feed_items if feed_items is not None else FEED_ITEMS[:1], VACANCIES)
     if landing_html:
         client.landing_html.update(landing_html)

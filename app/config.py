@@ -1,6 +1,7 @@
 """Конфигурация бота. Все настройки берутся из .env / переменных окружения."""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +9,33 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+log = logging.getLogger("hirify.config")
+
+# Переменные эпохи cookie-скрейпинга: в режиме rest (по умолчанию) больше не
+# действуют. Читаются для обратной совместимости (аварийный cookie-путь живёт),
+# но при работе через официальный REST API игнорируются — по одному
+# предупреждению на переменную за запуск (не спамим лог на каждый poll).
+_DEPRECATED_ENV = (
+    "HIRIFY_COOKIE",           # сессия браузера → не нужна: публичный слой открыт, agent-ключ в HIRIFY_AGENT_KEY
+    "AUTH_VIEWS_HOUR_MAX",     # квоты просмотров аккаунта → лимиты берёт GET /api/agent/me
+    "AUTH_VIEWS_DAY_MAX",
+    "ANON_FIRST",              # анонимный лендинг → публичный REST и так без ключа
+    "HIRIFY_PROXY",            # прокси от датацентр-IP → официальному API прокси не нужен
+)
+_warned_deprecated: set[str] = set()
+
+
+def warn_deprecated_env(source_mode: str) -> None:
+    """Предупредить (один раз на переменную) о env, не действующих в режиме rest."""
+    if source_mode != "rest":
+        return
+    for name in _DEPRECATED_ENV:
+        if name in _warned_deprecated:
+            continue
+        if (os.getenv(name) or "").strip():
+            _warned_deprecated.add(name)
+            log.warning("Переменная %s устарела (режим rest) и игнорируется: см. HIRIFY_AGENT_KEY", name)
 
 
 def _get_bool(name: str, default: bool) -> bool:
@@ -50,9 +78,13 @@ class Feed:
     key: str          # короткое имя: remote / global / tg_cpa_people …
     label: str        # человекочитаемая метка для карточки и статуса
     base_url: str     # адрес лендинга (HTML-фолбэк и человеческие ссылки)
-    api_params: str = ""  # фильтр раздела для JSON-API (hirify)
+    api_params: str = ""  # фильтр раздела для JSON-API (hirify, cookie-путь)
     source: str = "hirify"  # "hirify" | "tg"
     channel: str = ""       # имя ТГ-канала (для source="tg")
+    # Фильтры раздела для ОФИЦИАЛЬНОГО REST API (HIRIFY_SOURCE_MODE=rest).
+    # Пусто → берём api_params (ключи совпадают). Отличается только «global»:
+    # remote_type признан устаревшим (422), вместо него worldwide_remote.
+    rest_params: str = ""
 
 
 # Готовые «разделы» hirify.me. Лендинги — те же фид-страницы сайта с
@@ -62,17 +94,28 @@ class Feed:
 #   crypto  → «Crypto & Web3» (крипто-индустрия, любой формат)
 #   crypto_remote → пересечение: крипта + удалёнка
 #   all     → общий фид без раздела (прежнее поведение)
+# rest_params — те же разделы в терминах ОФИЦИАЛЬНОГО REST API (T-миграция):
+# устаревшие ключи (remote_type и пр., 422) не используются нигде.
 FEED_PRESETS: dict[str, Feed] = {
     "remote": Feed("remote", "🏠 Удалёнка", "https://hirify.me/remote-it-jobs",
                    api_params="work_format=remote"),
     "global": Feed("global", "🌍 Глобальная удалёнка", "https://hirify.me/remote-jobs",
-                   api_params="remote_type=global"),
+                   api_params="remote_type=global",
+                   rest_params="worldwide_remote=true"),
     "crypto": Feed("crypto", "🪙 Crypto & Web3", "https://hirify.me/web3-crypto-jobs",
                    api_params="search=crypto"),
     "crypto_remote": Feed("crypto_remote", "🪙🌍 Crypto Remote", "https://hirify.me/web3-crypto-remote-jobs",
                            api_params="search=crypto&work_format=remote"),
     "all": Feed("all", "🔎 Все вакансии", "https://hirify.me/"),
 }
+
+
+def feed_rest_params(feed: Feed) -> str:
+    """Фильтры раздела для официального REST API (rest-режим).
+
+    rest_params пресета → api_params (для remote/crypto ключи совпадают).
+    """
+    return feed.rest_params or feed.api_params
 
 
 def parse_feeds(raw: str) -> list[Feed]:
@@ -176,8 +219,37 @@ class Config:
         ).lstrip("?")
     )
     hirify_base: str = field(default_factory=lambda: os.getenv("HIRIFY_BASE", "https://hirify.me").rstrip("/"))
-    # JSON-API сайта (Laravel Sanctum, отдельный домен): вакансии и контакты
+    # Официальный REST/Agent API (api.hirify.me). Публичный слой (каталог,
+    # карточка, facets, openapi.json) открыт без ключа; agent-эндпоинты —
+    # по Bearer-ключу. Переопределяется в тестах на локальный мок.
     hirify_api_base: str = field(default_factory=lambda: os.getenv("HIRIFY_API_BASE", "https://api.hirify.me").rstrip("/"))
+    # Ключ Agent API (https://hirify.me/mcp-api, входит в Hirify Plus):
+    # ТОЛЬКО из окружения/секретов — никогда в коде и никогда в БД.
+    # Пусто = деградированный режим: бот работает на публичном слое без
+    # контактов (CONTACTS_MODE автоматически падает до resolve), кнопка
+    # карточки ведёт на публичную страницу вакансии.
+    hirify_agent_key: str = field(default_factory=lambda: os.getenv("HIRIFY_AGENT_KEY", "").strip())
+    # Режим источника данных hirify:
+    #   "rest"   — официальный REST/Agent API (по умолчанию и после мержа);
+    #   "cookie" — АВАРИЙНЫЙ путь скрейпинга с cookie (живёт в коде, но
+    #              не используется, пока режим rest; /setcookie скрыт).
+    hirify_source_mode: str = field(default_factory=lambda: (os.getenv("HIRIFY_SOURCE_MODE", "rest").strip().lower() or "rest"))
+    # Глубина листинга каталога за один проход (страниц по 15 вакансий).
+    # Анти-скрейпинг политика hirify: глубже 3 страниц без узкого фильтра —
+    # ошибка конфигурации, поэтому значение выше 3 ломает конфиг на старте
+    # (падаем громко, а не молча листаем 15 928 страниц каталога).
+    hirify_list_pages: int = field(default_factory=lambda: _get_int("HIRIFY_LIST_PAGES", 2))
+    # Минимальный период между запросами ЛИСТИНГА каталога, мин (анти-метроном):
+    # сам монитор ходит не чаще POLL_MINUTES, это страховка для /fresh-нажатий
+    # и «метлы», чтобы не дёргать каталог чаще раза в N минут.
+    hirify_list_period_min: int = field(default_factory=lambda: _get_int("HIRIFY_LIST_PERIOD_MIN", 5))
+    # Локальный суточный бюджет запросов к API (лимит аккаунта 5000/сутки,
+    # локальный запас 4500). Счётчик в клиенте, сброс в UTC-полночь; при
+    # исчерпании — HirifyQuotaError локально, без похода в сеть.
+    hirify_daily_budget: int = field(default_factory=lambda: _get_int("HIRIFY_DAILY_BUDGET", 4500))
+    # Локальный суточный бюджет reveal: 0 = не ограничивать локально,
+    # реальные цифры квоты берём только из GET /api/agent/me.
+    hirify_reveal_budget: int = field(default_factory=lambda: _get_int("HIRIFY_REVEAL_BUDGET", 0))
 
     # Строгая клиентская проверка поверх серверных лендингов:
     # remote_strict  — выкидывать вакансию, если на её странице явно указан
@@ -211,18 +283,22 @@ class Config:
     # флагать (анти-automation_detected). API hirify (cookie) остаётся
     # фолбэком, когда на публичной странице контакта не нашлось.
     anon_first: bool = field(default_factory=lambda: _get_bool("ANON_FIRST", True))
-    # РЕЖИМ КОНТАКТОВ (CONTACTS_MODE) — главный анти-флаг слой с 12.11.2026:
-    # "button" (по умолчанию) — карточка уходит подписчику СРАЗУ из анонимных
-    #   данных (фид + публичная страница); контакт человек получает нажатием
-    #   кнопки «Показать контакты» — ровно ОДИН auth-запрос от живого интереса.
-    #   Пачек авто-просмотров нет → флагу automation_detected нечего ловить;
-    #   доставка не встаёт на паузах флага, вакансии не теряются.
-    #   (Замер 11.11: публичный контакт виден лишь в ~5% вакансий — старый
-    #   «анонимный путь» SEO-разметки hirify прикрыл.)
-    # "auto" — старое поведение: бот сам открывает данные+контакты от имени
-    #   аккаунта (квоты AUTH_VIEWS_* и пауза флага ограничивают; риск флага
-    #   остаётся — свежий аккаунт с таким паттерном флажится за часы).
-    contacts_mode: str = field(default_factory=lambda: (os.getenv("CONTACTS_MODE", "button").strip().lower() or "button"))
+    # РЕЖИМ КОНТАКТОВ (CONTACTS_MODE) — в режиме rest (по умолчанию):
+    #   "reveal"  — перед доставкой звоним POST /api/agent/vacancies/{id}/reveal
+    #               (нужен HIRIFY_AGENT_KEY). Вышел контакт → карточка сразу с
+    #               «Написать рекрутеру». Дефолт после миграции на REST.
+    #   "resolve" — без ключа: контакт ищем в исходном Telegram-посте по
+    #               отпечатку вокруг %contact_placeholder% (resolver.py).
+    #   "off"     — контакты не достаём вовсе; кнопка карточки ведёт на
+    #               публичную страницу hirify.me/jobs/{slug}.
+    # Без ключа «reveal» автоматически деградирует до «resolve» (см.
+    # effective_contacts_mode). Аварийный cookie-путь понимает старые
+    # значения «button»/«auto» (в rest-режиме они считаются «reveal»).
+    contacts_mode: str = field(default_factory=lambda: (os.getenv("CONTACTS_MODE", "reveal").strip().lower() or "reveal"))
+    # Дополнительные Telegram-каналы для резолва контактов (через запятую,
+    # без @): к ним ходим, если application_channel вакансии пуст/нечитаем.
+    # Читаются анонимно через t.me/s/<имя> — как обычные источники каналов.
+    contacts_resolve_channels: str = field(default_factory=lambda: os.getenv("CONTACTS_RESOLVE_CHANNELS", "").strip())
     # ПРЕФЕТЧ КОНТАКТОВ (CONTACTS_PREFETCH, по умолчанию ВКЛ с 01.12.2026 —
     # решение владельца «оформлять hirify-вакансии как все»): в кнопочном
     # режиме ПЕРЕД доставкой делаем ОДИН auth-запрос контактов — тот же,
@@ -233,11 +309,8 @@ class Config:
     # с кнопкой «Показать контакты», контакт по нажатию человека: ничего
     # не теряем. 0 — прежнее поведение (кнопка всегда).
     contacts_prefetch: bool = field(default_factory=lambda: _get_bool("CONTACTS_PREFETCH", True))
-    # Квоты на запросы ОТ ИМЕНИ АККАУНТА (данные вакансии + контакты): лимит
-    # в час и в сутки. Превышение — остальные вакансии откладываются до
-    # следующего прохода (не теряются: фид анонимный, ретрай бесплатный).
-    # Аккаунт, просматривающий десятки вакансий подряд из IP датацентра —
-    # классический триггер automation_detected.
+    # Квоты на запросы ОТ ИМЕНИ АККАУНТА (УСТАРЕЛИ в режиме rest — цифры
+    # берём из GET /api/agent/me; живут только для аварийного cookie-пути).
     auth_views_hour_max: int = field(default_factory=lambda: _get_int("AUTH_VIEWS_HOUR_MAX", 12))
     auth_views_day_max: int = field(default_factory=lambda: _get_int("AUTH_VIEWS_DAY_MAX", 80))
 
@@ -341,6 +414,54 @@ class Config:
     # команды, присланные в минутный зазор между ранами, не должны теряться.
     drop_pending_updates: bool = field(default_factory=lambda: _get_bool("DROP_PENDING_UPDATES", True))
 
+    def __post_init__(self) -> None:
+        """Валидация на границе: плохое окружение должно падать громко
+        (ошибка конфигурации видна в логе рана сразу, а не молча гасит фичи)."""
+        self.hirify_source_mode = self.hirify_source_mode if self.hirify_source_mode in ("rest", "cookie") else "rest"
+        if self.hirify_list_pages < 1:
+            self.hirify_list_pages = 1
+        if self.hirify_list_pages > 3:
+            raise ValueError(
+                f"HIRIFY_LIST_PAGES={self.hirify_list_pages}: глубже 3 страниц каталога "
+                "без узкого фильтра — анти-скрейпинг политика hirify (ошибка конфигурации); "
+                "максимум 3")
+        if self.hirify_daily_budget < 1:
+            self.hirify_daily_budget = 1
+        # режим контактов: rest-мир — reveal/resolve/off; cookie-путь —
+        # старые button/auto. Легаси-значения в rest читаем как «reveal»
+        # (button+prefetch и reveal — одно и то же поведение доставки).
+        rest_modes = ("reveal", "resolve", "off")
+        cookie_modes = ("button", "auto") + rest_modes
+        if self.hirify_source_mode == "rest":
+            if self.contacts_mode in cookie_modes and self.contacts_mode not in rest_modes:
+                log.warning("CONTACTS_MODE=%s — легаси cookie-значение, в режиме rest работаю как reveal", self.contacts_mode)
+                self.contacts_mode = "reveal"
+            elif self.contacts_mode not in rest_modes:
+                log.warning("CONTACTS_MODE=%s не распознан — работаю как reveal", self.contacts_mode)
+                self.contacts_mode = "reveal"
+        else:
+            if self.contacts_mode not in cookie_modes:
+                log.warning("CONTACTS_MODE=%s не распознан — работаю как button", self.contacts_mode)
+                self.contacts_mode = "button"
+
+    @property
+    def effective_contacts_mode(self) -> str:
+        """Действующий режим контактов с учётом наличия ключа.
+
+        rest + reveal без HIRIFY_AGENT_KEY → resolve (деградация без падений:
+        бот продолжает работать на публичном слое, контакты — резолвом).
+        """
+        if self.hirify_source_mode != "rest":
+            return self.contacts_mode
+        if self.contacts_mode == "reveal" and not self.hirify_agent_key:
+            return "resolve"
+        return self.contacts_mode
+
+    @property
+    def degraded(self) -> bool:
+        """Деградированный режим: ключа нет, agent-эндпоинты недоступны."""
+        return self.hirify_source_mode == "rest" and not self.hirify_agent_key
+
     @property
     def feeds(self) -> list[Feed]:
         """Активные источники мониторинга: разделы hirify + ТГ-каналы."""
@@ -364,4 +485,5 @@ def load_config() -> Config:
     if not cfg.bot_token:
         # Токен можно передать и просто переменной окружения
         cfg.bot_token = os.getenv("BOT_TOKEN", "")
+    warn_deprecated_env(cfg.hirify_source_mode)
     return cfg
