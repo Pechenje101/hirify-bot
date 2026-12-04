@@ -226,3 +226,27 @@ def test_rest_hash_stable_and_content_based():
     c2 = VacancyCard.from_raw(card_raw(8, title="Senior Dev 7", company_title="Acme Crypto"))
     assert src.rest_hash(c1) == src.rest_hash(c2)  # тот же контент — тот же хэш
     assert src.rest_hash(c1) == rest_dedup_hash("Acme Crypto", "Senior Dev 7", "remote", "")
+
+def test_listing_period_survives_fresh_boot(monkeypatch):
+    """Регрессия CI: на свежезагруженной машине time.monotonic() < периода
+    (раннеры Actions живут минуты). Нулевая инициализация метки ошибочно
+    считала ПЕРВЫЙ запрос «недавним» — листинг молча пропускался. Сентинел
+    None: первый вызов всегда ходит в каталог."""
+    routes = [
+        ("GET", "/api/vacancies?", listing([fresh_card(1)])),
+        ("GET", "/api/vacancies/1-", FakeResponse(200, detail_raw(1))),
+    ]
+    src, sess, db = make_source(routes, hirify_list_period_min=5)
+    boot = {"t": 45.0}  # машина загрузилась 45 секунд назад
+
+    def fake_monotonic():
+        return boot["t"]
+
+    monkeypatch.setattr("app.sources.hirify_rest.time.monotonic", fake_monotonic)
+    first = asyncio.run(src.fetch_new(None))
+    assert len(first) == 1  # первый запрос НЕ заглушён
+    # вторым вызовом «проходит» 10 секунд — листинг заглушён периодом
+    boot["t"] = 55.0
+    assert asyncio.run(src.fetch_new(None)) == []
+    assert len([c for c in sess.calls if "page=" in c["url"] or c["url"].endswith("/api/vacancies")]) >= 1
+    db.close()
