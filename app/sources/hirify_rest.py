@@ -57,7 +57,10 @@ class HirifyRestSource:
         self.cfg = cfg
         self.client = client
         self.db = db
-        self._last_listing_ts = 0.0  # анти-метроном каталога
+        # анти-метроном каталога; None — каталог ещё не читали (сравнивать с
+        # 0.0 нельзя: на свежезагруженной машине time.monotonic() < периода,
+        # и первый запрос ошибочно считался бы «недавним» — ловилось на CI)
+        self._last_listing_ts: Optional[float] = None
 
     # ---------------------------------------------------------------- API
 
@@ -71,7 +74,7 @@ class HirifyRestSource:
         """
         if self._listing_too_often():
             log.debug("Каталог hirify запрашивался %.0f с назад — пропускаю листинг",
-                      time.monotonic() - self._last_listing_ts)
+                      time.monotonic() - (self._last_listing_ts or 0.0))
             return []
         filters = self._feed_filters(feed)
         cards = await asyncio.to_thread(self.client.recent, None, **filters)
@@ -108,6 +111,8 @@ class HirifyRestSource:
 
     def _listing_too_often(self) -> bool:
         """Анти-метроном: каталог не чаще раза в HIRIFY_LIST_PERIOD_MIN минут."""
+        if self._last_listing_ts is None:
+            return False  # каталог ещё не читали в этом процессе
         period = max(0, self.cfg.hirify_list_period_min) * 60
         if period <= 0:
             return False
