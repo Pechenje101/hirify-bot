@@ -12,13 +12,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 log = logging.getLogger("hirify.config")
 
-# Переменные эпохи cookie-скрейпинга: в режиме rest (по умолчанию) больше не
+# Переменные эпохи agent-ключа: в режиме rest (по умолчанию) больше не
 # действуют. Читаются для обратной совместимости (аварийный cookie-путь живёт),
 # но при работе через официальный REST API игнорируются — по одному
 # предупреждению на переменную за запуск (не спамим лог на каждый poll).
+# HIRIFY_COOKIE здесь НЕ живёт: в бесплатную эпоху cookie снова нужен (это
+# фолбэк HIRIFY_SESSION_COOKIE для эндпоинта контактов), а не наследие.
 _DEPRECATED_ENV = (
-    "HIRIFY_COOKIE",           # сессия браузера → не нужна: публичный слой открыт, agent-ключ в HIRIFY_AGENT_KEY
-    "AUTH_VIEWS_HOUR_MAX",     # квоты просмотров аккаунта → лимиты берёт GET /api/agent/me
+    "AUTH_VIEWS_HOUR_MAX",    # квоты просмотров аккаунта → лимиты берёт GET /api/agent/me
     "AUTH_VIEWS_DAY_MAX",
     "ANON_FIRST",              # анонимный лендинг → публичный REST и так без ключа
     "HIRIFY_PROXY",            # прокси от датацентр-IP → официальному API прокси не нужен
@@ -57,6 +58,22 @@ def _get_float(name: str, default: float) -> float:
         return float(os.getenv(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def _get_tuple(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """'telegram, hirify' → ('telegram', 'hirify'); пусто/мусор — дефолт."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    return tuple(p.strip().lower() for p in raw.split(",") if p.strip()) or default
+
+
+# «Платное море» каталога (facets.sources: global 223 198 + scout): контакт
+# там — url карьерной страницы, который и так лежит в apply_url карточки.
+# Три попытки в сутки на этот океан не тратим: при CONTACTS_POLICY=free_only
+# эти источники не читаются вовсе, при free_then_resolve — контакт только
+# резолвом в исходный ТГ-пост, без POST /contacts.
+RESOLVE_ONLY_SOURCES: tuple[str, ...] = ("scout", "global")
 
 
 # ---------------------------------------------------------------- фиды
@@ -309,6 +326,30 @@ class Config:
     # с кнопкой «Показать контакты», контакт по нажатию человека: ничего
     # не теряем. 0 — прежнее поведение (кнопка всегда).
     contacts_prefetch: bool = field(default_factory=lambda: _get_bool("CONTACTS_PREFETCH", True))
+    # --- КОНТАКТЫ БЕСПЛАТНОЙ ЭПОХИ (cookie + POST /api/vacancies/{slug}/contacts) ---
+    # Agent API (/api/agent/*) закрыт подпиской Plus (403 premium_required) —
+    # на бесплатном аккаунте контакты берутся только сессионным эндпоинтом.
+    # Cookie-сессия браузера hirify.me: публичный слой REST открыт без неё,
+    # но контакты сервер отдаёт только авторизованному. Обновляется на ходу
+    # командой /setcookie; хранить в секретах окружения.
+    hirify_session_cookie: str = field(default_factory=lambda: os.getenv("HIRIFY_SESSION_COOKIE", "").strip())
+    # Ведро БЕЗЛИМИТНЫХ контактов: source этих вакансий отдаёт /contacts без
+    # счётчика (проверено живьём: source=telegram ↔ access_type=free_vacancy,
+    # таких в каталоге 8 810). Остальные источники — ведро free_attempt:
+    # 3 попытки в сутки на аккаунт.
+    hirify_free_sources: tuple[str, ...] = field(default_factory=lambda: _get_tuple("HIRIFY_FREE_SOURCES", ("telegram",)))
+    # Политика контактов бесплатного аккаунта:
+    #   "free_only"         — только безлимитное ведро (telegram): попытки
+    #                         не тратятся вовсе, платные источники без контактов;
+    #   "free_then_resolve" — безлимитное ведро + бережёные free_attempt на
+    #                         своих источниках (hirify/ru/ru_global) + резолв
+    #                         в исходном ТГ-посте для остальных (scout/global);
+    #   "off"               — контакты не достаём вовсе, кнопка ведёт на
+    #                         публичную страницу hirify.me/jobs/{slug}.
+    contacts_policy: str = field(default_factory=lambda: (os.getenv("CONTACTS_POLICY", "free_then_resolve").strip().lower() or "free_then_resolve"))
+    # Ниже этого остатка free_attempt не тратим (1 = держать запас; истина
+    # всё равно в remaining_attempts ответа сервера — это лишь предохранитель).
+    contacts_min_attempts: int = field(default_factory=lambda: _get_int("CONTACTS_MIN_ATTEMPTS", 1))
     # Квоты на запросы ОТ ИМЕНИ АККАУНТА (УСТАРЕЛИ в режиме rest — цифры
     # берём из GET /api/agent/me; живут только для аварийного cookie-пути).
     auth_views_hour_max: int = field(default_factory=lambda: _get_int("AUTH_VIEWS_HOUR_MAX", 12))
@@ -427,6 +468,23 @@ class Config:
                 "максимум 3")
         if self.hirify_daily_budget < 1:
             self.hirify_daily_budget = 1
+        # политика контактов бесплатной эпохи (cookie + POST /contacts)
+        policies = ("free_only", "free_then_resolve", "off")
+        if self.contacts_policy not in policies:
+            log.warning("CONTACTS_POLICY=%s не распознан — работаю как free_then_resolve", self.contacts_policy)
+            self.contacts_policy = "free_then_resolve"
+        if self.contacts_min_attempts < 0:
+            self.contacts_min_attempts = 0
+        if self.contacts_policy != "off" and not (
+            self.hirify_session_cookie or self.hirify_cookie
+        ):
+            # одно предупреждение на запуск: без cookie бесплатный путь теряет
+            # ВСЕ контакты (публичный слой их не отдаёт) — но бот продолжает
+            # работать резолвом/кнопкой, это не ошибка конфигурации
+            log.warning(
+                "HIRIFY_SESSION_COOKIE не задан: POST /api/vacancies/{slug}/contacts "
+                "недоступен — контакты бесплатного пути берутся только резолвом "
+                "(обновить: /setcookie)")
         # режим контактов: rest-мир — reveal/resolve/off; cookie-путь —
         # старые button/auto. Легаси-значения в rest читаем как «reveal»
         # (button+prefetch и reveal — одно и то же поведение доставки).

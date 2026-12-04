@@ -141,7 +141,10 @@ class HirifyClient:
 
     def __init__(self, config):
         self.cfg = config
-        self.cookie: str = config.hirify_cookie
+        # Бесплатная эпоха: cookie нужен эндпоинту контактов (POST /api/vacancies/
+        # {slug}/contacts) — берём HIRIFY_SESSION_COOKIE, легаси HIRIFY_COOKIE
+        # остаётся фолбэком (аварийный cookie-путь читает его же).
+        self.cookie: str = (config.hirify_session_cookie or config.hirify_cookie or "").strip()
         self._httpx: Optional[httpx.AsyncClient] = None
         self._curl: Optional["CurlAsyncSession"] = None  # type: ignore[valid-type]
         self.engine: str = "none"   # 'curl_cffi(<target>)' | 'httpx' | 'httpx+h2'
