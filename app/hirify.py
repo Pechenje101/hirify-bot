@@ -28,6 +28,7 @@ import logging
 import random
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional
@@ -42,11 +43,13 @@ log = logging.getLogger("hirify.client")
 try:
     from curl_cffi import CurlError as CurlCffiError
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    from curl_cffi.requests import Session as CurlSyncSession
 
     HAS_CURL_CFFI = True
 except ImportError:  # pragma: no cover - зависит от окружения
     CurlCffiError = None  # type: ignore[assignment,misc]
     CurlAsyncSession = None  # type: ignore[assignment,misc]
+    CurlSyncSession = None  # type: ignore[assignment,misc]
     HAS_CURL_CFFI = False
 
 # Ошибки транспорта, после которых имеет смысл подождать и повторить.
@@ -97,6 +100,68 @@ class HirifyNotFound(HirifyError):
     """Страница не существует (404/410) — повторять бессмысленно."""
 
 
+# ------------------------------------------------- контакты бесплатной эпохи
+
+class HirifySessionExpired(RuntimeError):
+    """401 Authentication required на /contacts: сессия (cookie) протухла —
+    наверх, в алерт админу («обнови через /setcookie»)."""
+
+
+class HirifyAttemptsExhausted(RuntimeError):
+    """Бесплатные попытки контактов исчерпаны (403 No free attempts
+    remaining) и мы уже знаем об этом — до сброса в полночь UTC эндпоинт
+    не дёргаем вовсе."""
+
+
+# Типы контактов сервера (contacts[].type); всё прочее — не контакт
+CONTACT_KINDS = ("telegram", "email", "url", "phone", "linkedin",
+                 "messenger", "whatsapp")
+
+
+@dataclass(frozen=True, slots=True)
+class Contact:
+    """Один контакт из POST /api/vacancies/{slug}/contacts.
+
+    kind — тип с сервера (telegram|email|url|…); value для telegram — хэндл
+    БЕЗ «@» (нормализуем на границе), display — как показать человеку.
+    short_code — внутренний код трекинга hirify, сюда НЕ попадает никогда.
+    """
+
+    kind: str
+    value: str
+    display: str
+
+    def as_tg(self, origin: str = "contacts"):
+        """Приведение к карточному типу (source=origin — как контакт добыт)."""
+        from .parsing import TGContact
+
+        if self.kind == "telegram":
+            return TGContact("username", self.value, self.display,
+                             f"https://t.me/{self.value}", origin)
+        # email/phone/url/… — не t.me-ссылки: в БД пишем, кнопкой не делаем
+        return TGContact(self.kind, self.value, self.display, "", origin)
+
+
+@dataclass(frozen=True, slots=True)
+class ContactsResult:
+    """Ответ /contacts целиком: access_type решает, чьё это ведро.
+
+    free_vacancy — безлимит (наше бесплатное ведро, remaining=None);
+    free_attempt — попытка потрачена, remaining уменьшается (3/сутки);
+    exhausted=True — 403 «No free attempts remaining» (до сброса не дёргать).
+    """
+
+    contacts: tuple[Contact, ...]
+    access_type: Optional[str]
+    remaining_attempts: Optional[int]
+    exhausted: bool = False
+
+
+def _utc_today() -> str:
+    """Дата UTC (ключ суточного счётчика попыток; сброс в полночь UTC)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def _retry_after_seconds(resp) -> float:
     """Retry-After в секундах: по RFC 7231 заголовок может быть и числом,
     и HTTP-датой. Дата/мусор не должны ронять проход — возвращаем запасные 5 с.
@@ -139,12 +204,21 @@ def _parse_gap(raw: str, default: tuple[float, float]) -> tuple[float, float]:
 class HirifyClient:
     """Асинхронный клиент с полем cookie, который можно менять на ходу."""
 
-    def __init__(self, config):
+    def __init__(self, config, sync_session=None):
         self.cfg = config
         # Бесплатная эпоха: cookie нужен эндпоинту контактов (POST /api/vacancies/
         # {slug}/contacts) — берём HIRIFY_SESSION_COOKIE, легаси HIRIFY_COOKIE
         # остаётся фолбэком (аварийный cookie-путь читает его же).
         self.cookie: str = (config.hirify_session_cookie or config.hirify_cookie or "").strip()
+        # синхронная сессия для /contacts (curl_cffi chrome): создаётся лениво,
+        # в тестах подменяется фейком (sync_session=...)
+        self._sync = sync_session
+        self._xsrf_token: str = ""
+        self._last_contacts_ts = 0.0
+        self._attempts_exhausted_day: str = ""
+        # «человеческий» темп между вскрытиями контактов (сек): единственный
+        # эндпоинт, который стоит бесплатному аккаунту денег — не спешим
+        self.contacts_gap: tuple[float, float] = (1.0, 1.5)
         self._httpx: Optional[httpx.AsyncClient] = None
         self._curl: Optional["CurlAsyncSession"] = None  # type: ignore[valid-type]
         self.engine: str = "none"   # 'curl_cffi(<target>)' | 'httpx' | 'httpx+h2'
@@ -206,8 +280,11 @@ class HirifyClient:
             self._httpx = None
 
     def set_cookie(self, cookie: str) -> None:
-        """Обновляем cookie на ходу (например, командой /setcookie)."""
+        """Обновляем cookie на ходу (например, командой /setcookie).
+
+        Кэш XSRF-токена привязан к сессии — новая сессия, новый токен."""
         self.cookie = (cookie or "").strip()
+        self._xsrf_token = ""
 
     @property
     def has_cookie(self) -> bool:
@@ -441,3 +518,199 @@ class HirifyClient:
             items = data.get("data") or []
             return items if isinstance(items, list) else []
         return data if isinstance(data, list) else []
+
+    # --------------------------------------------- контакты (бесплатная эпоха)
+
+    def _sync_session(self):
+        """Ленивая СИНХРОННАЯ сессия для /contacts: curl_cffi с имперсонацией
+        chrome (настоящий TLS-отпечаток); нет curl_cffi — откат на httpx.
+        Вызовы уходят в asyncio.to_thread — асинхронный двигатель не трогаем."""
+        if self._sync is None:
+            if HAS_CURL_CFFI:
+                self._sync = CurlSyncSession(impersonate="chrome")  # type: ignore[misc]
+            else:  # pragma: no cover - зависит от окружения
+                self._sync = httpx.Client(
+                    headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
+                    timeout=self.cfg.request_timeout_sec, follow_redirects=True)
+        return self._sync
+
+    def _close_sync(self) -> None:
+        """Закрыть синхронную сессию (best-effort, при остановке бота)."""
+        if self._sync is not None and hasattr(self._sync, "close"):
+            try:
+                self._sync.close()
+            except Exception as e:  # noqa: BLE001 — best-effort
+                log.debug("best-effort действие не удалось: %s", e)
+        self._sync = None
+
+    def _xsrf_from_cookie_str(self) -> str:
+        """Токен из СОБСТВЕННОЙ строки cookie (легаси-путь, без sanctum)."""
+        for part in self.cookie.split(";"):
+            k, _, val = part.strip().partition("=")
+            if k == "XSRF-TOKEN":
+                return unquote(val)
+        return ""
+
+    def ensure_xsrf(self) -> str:
+        """Токен XSRF для POST-запросов: GET /sanctum/csrf-cookie → 204,
+        токен из cookie XSRF-TOKEN (urldecode), кэш в памяти.
+
+        Один раз за сессию; обновляется при 419 или смене cookie (set_cookie).
+        Если sanctum не отдал токен — фолбэк на разбор строки cookie (так
+        работала cookie-эпоха до rest-миграции)."""
+        if self._xsrf_token:
+            return self._xsrf_token
+        sess = self._sync_session()
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://hirify.me/",
+            "Sec-Fetch-Site": "same-site",
+        }
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        try:
+            resp = sess.get(self.cfg.hirify_api_base + "/sanctum/csrf-cookie",
+                            headers=headers, timeout=self.cfg.request_timeout_sec)
+            self._clear_sync_jar()
+            raw = ""
+            try:
+                raw = resp.cookies.get("XSRF-TOKEN") or ""
+            except Exception as e:  # noqa: BLE001 — фейк/странная сессия
+                log.debug("best-effort чтение XSRF из ответа не удалось: %s", e)
+            token = unquote(raw) if raw else ""
+            if resp.status_code in (200, 204) and token:
+                self._xsrf_token = token
+                return token
+            log.debug("sanctum/csrf-cookie: HTTP %s, токен %s — беру из строки cookie",
+                      resp.status_code, "получен" if token else "не получен")
+        except Exception as e:  # noqa: BLE001 — sanctum недоступен: фолбэк ниже
+            log.debug("sanctum/csrf-cookie не ответил (%s) — токен из строки cookie", e)
+        token = self._xsrf_from_cookie_str()
+        if token:
+            self._xsrf_token = token
+            return token
+        raise HirifyError("XSRF-токен не добыть: ни sanctum, ни cookie")
+
+    def _clear_sync_jar(self) -> None:
+        """Set-Cookie от сервера не копим: кто мы в каждом запросе, решает
+        только наш явный заголовок Cookie (как в асинхронном транспорте)."""
+        try:
+            jar = getattr(self._sync, "cookies", None)
+            if jar is not None and hasattr(jar, "clear"):
+                jar.clear()
+        except Exception as e:  # noqa: BLE001 — jar может быть уже пуст
+            log.debug("best-effort действие не удалось: %s", e)
+
+    def _contacts_pace(self) -> None:
+        """Пауза 1.0–1.5 с МЕЖДУ вызовами контактов: единственный эндпоинт,
+        который стоит бесплатному аккаунту денег (3 попытки/сутки)."""
+        lo, hi = self.contacts_gap
+        elapsed = time.monotonic() - self._last_contacts_ts
+        if self._last_contacts_ts > 0 and elapsed < hi:
+            time.sleep(max(0.0, random.uniform(lo, hi) - elapsed))
+        self._last_contacts_ts = time.monotonic()
+
+    @staticmethod
+    def _parse_contacts(data) -> ContactsResult:
+        """Тело 200-ответа → ContactsResult. Защитно: мусорные элементы и
+        неизвестные типы пропускаем, ответ без contacts — НЕ ошибка (пусто
+        и access_type как есть). Значение telegram нормализуем: без «@»."""
+        if not isinstance(data, dict):
+            return ContactsResult((), None, None)
+        out: list[Contact] = []
+        for c in data.get("contacts") or []:
+            if not isinstance(c, dict):
+                continue
+            kind = str(c.get("type") or "").strip().lower()
+            value = str(c.get("value") or "").strip()
+            if not kind or not value or kind not in CONTACT_KINDS:
+                continue  # short_code и неизвестные типы — не контакты
+            if kind == "telegram":
+                value = value.lstrip("@")
+                if not value:
+                    continue
+                out.append(Contact(kind, value, f"@{value}"))
+            else:
+                out.append(Contact(kind, value, value))
+        access = str(data.get("access_type") or "").strip().lower() or None
+        rem = data.get("remaining_attempts")
+        try:
+            remaining = int(rem) if rem is not None else None
+        except (TypeError, ValueError):
+            remaining = None
+        return ContactsResult(tuple(out), access, remaining)
+
+    def contacts(self, slug: str) -> ContactsResult:
+        """Контакты вакансии: POST /api/vacancies/{slug}/contacts.
+
+        Единственный «платный» эндпоинт бесплатного аккаунта — поэтому:
+          · 403 НИКОГДА не ретраим (лимит, а не сбой): No free attempts →
+            exhausted=True и локальная память «до полуночи UTC не дёргать»;
+          · 419 — обновляем XSRF (ensure_xsrf) и повторяем ОДИН раз;
+            второй 419 — наверх (сессия сломана);
+          · 401 Authentication required — HirifySessionExpired наверх
+            (алерт админу «обнови через /setcookie»);
+          · X-XSRF-TOKEN — из ensure_xsrf (urldecode), Origin/Referer сайта.
+        """
+        if self._attempts_exhausted_day == _utc_today():
+            # уже знаем: попыток нет до сброса — в сеть не ходим вовсе
+            raise HirifyAttemptsExhausted(
+                "бесплатные попытки контактов исчерпаны (до сброса в полночь UTC)")
+        self._contacts_pace()
+        url = f"{self.cfg.hirify_api_base}/api/vacancies/{slug}/contacts"
+        headers = self._contacts_headers(self.ensure_xsrf())
+        resp = self._sync_post(url, headers)
+        if resp.status_code == 419:
+            # токен устарел: один повтор с обновлённым XSRF
+            self._xsrf_token = ""
+            headers = self._contacts_headers(self.ensure_xsrf())
+            resp = self._sync_post(url, headers)
+            if resp.status_code == 419:
+                raise HirifyAuthError("XSRF-токен не принимается (HTTP 419 повторно)")
+        if resp.status_code == 401:
+            # сессия протухла: токен и cookie мертвы, наверх — в алерт админу
+            self._xsrf_token = ""
+            raise HirifySessionExpired(
+                "сессия hirify не принята (HTTP 401 Authentication required)")
+        if resp.status_code == 403:
+            body = (resp.text or "")[:200]
+            if "No free attempts" in body or "Premium subscription" in body:
+                self._attempts_exhausted_day = _utc_today()
+                log.info("hirify /contacts: бесплатные попытки исчерпаны (403) — до сброса не дёргаю")
+                return ContactsResult((), None, 0, exhausted=True)
+            if "automation" in body or "automated" in body:
+                raise HirifyAutomationError(
+                    f"сайт заподозрил автоматизацию (HTTP 403): {body}")
+            raise HirifyRestrictedError(f"доступ к контактам ограничен (HTTP 403): {body}")
+        if resp.status_code != 200:
+            raise HirifyError(
+                f"hirify вернул HTTP {resp.status_code} для {url}: {(resp.text or '')[:120]}")
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise HirifyError(f"api.hirify.me вернул не JSON: {e}") from e
+        return self._parse_contacts(data)
+
+    def _contacts_headers(self, xsrf_token: str) -> dict:
+        """Заголовки POST /contacts: JSON + XSRF + Origin/Referer сайта."""
+        h = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-XSRF-TOKEN": xsrf_token,
+            "Origin": "https://hirify.me",
+            "Referer": "https://hirify.me/",
+            "Sec-Fetch-Site": "same-site",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        return h
+
+    def _sync_post(self, url: str, headers: dict):
+        """Один POST синхронной сессией (jar не копим — см. _clear_sync_jar)."""
+        sess = self._sync_session()
+        resp = sess.post(url, headers=headers, json={},
+                         timeout=self.cfg.request_timeout_sec)
+        self._clear_sync_jar()
+        return resp
