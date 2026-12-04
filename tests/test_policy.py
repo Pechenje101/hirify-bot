@@ -22,9 +22,9 @@ from app.db import Database
 from app.hirify import HirifyClient
 from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
-from tests.test_hirify_rest import FakeSession
+from tests.test_hirify_rest import FakeResponse, FakeSession
 from tests.test_monitor_rest import (
-    FakeChannelClient, FakeSender, fresh_routes,
+    FakeChannelClient, FakeSender, fresh_routes, rest_detail_raw,
 )
 
 API = "https://api.test.hirify"
@@ -134,17 +134,74 @@ def test_contacts_cached_second_pass_no_second_call():
 # ------------------------------------------------------------- scout / free_only
 
 def test_scout_free_only_goes_nowhere():
-    """source=scout + CONTACTS_POLICY=free_only: попытки не тратятся ВООБЩЕ
-    (ни /contacts, ни контакта в карточке); T4 усилит — источник выкинет
-    такие карточки ещё до detail."""
+    """source=scout + CONTACTS_POLICY=free_only: источник выкидывает карточку
+    ещё ДО detail — ни открытия, ни /contacts, ни доставки, ни записи в БД
+    (критерий приёмки 2)."""
     routes = fresh_routes([503], source="scout")
     sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
     mon, rest, sess, sync, sender, db = make_free_monitor(
         routes, sync_routes, contacts_policy="free_only")
     stats = asyncio.run(mon.poll_once(source="test"))
-    assert contacts_posts(sync) == []              # /contacts ни разу
-    assert stats["contacts_attempt"] == 0 and stats["contacts_free"] == 0
-    assert not sender.vacancies[0].has_direct_contact
+    assert stats["total"] == 0                     # до конвейера не дошло
+    assert not any("/api/vacancies/503-" in c["url"] for c in sess.calls)
+    assert contacts_posts(sync) == []              # и /contacts ни разу
+    assert sender.vacancies == []
+    assert db.get_job(503) is None                 # в БД тоже не попала
+    db.close()
+
+
+def test_catalog_traversal_priority_telegram_first():
+    """Порядок обхода каталога (T4): telegram → свои (hirify/ru/ru_global)
+    → scout/global — детали открываются именно в этом порядке (лимит
+    MAX_PER_POLL достаётся бесплатному ведру первым)."""
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_hirify_rest import card_raw, listing
+
+    now = datetime.now(timezone.utc)
+    stamp = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    mixed = [
+        card_raw(701, source="scout", created_at=stamp, updated_at=stamp),
+        card_raw(702, source="global", created_at=stamp, updated_at=stamp),
+        card_raw(703, source="hirify", created_at=stamp, updated_at=stamp),
+        card_raw(704, source="telegram", created_at=stamp, updated_at=stamp),
+    ]
+    routes = [("GET", "/api/vacancies?", listing(mixed))]
+    for vid in (701, 702, 703, 704):
+        routes.append(("GET", f"/api/vacancies/{vid}-",
+                       FakeResponse(200, rest_detail_raw(vid, created_at=stamp,
+                                                         updated_at=stamp))))
+    mon, rest, sess, sync, sender, db = make_free_monitor(routes)
+    details = asyncio.run(mon.rest_source.fetch_new(
+        since=now - timedelta(minutes=30)))
+    assert [d.card.vacancy_id for d in details] == [704, 703, 701, 702]
+    db.close()
+
+
+def test_catalog_free_only_drops_scout_before_detail():
+    """free_only: scout/global не открываются вовсе (detail не запрашивается)
+    — «платное море» не тратит даже бюджет запросов."""
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_hirify_rest import card_raw, listing
+
+    now = datetime.now(timezone.utc)
+    stamp = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    cards = [
+        card_raw(711, source="scout", created_at=stamp, updated_at=stamp),
+        card_raw(712, source="telegram", created_at=stamp, updated_at=stamp),
+    ]
+    routes = [
+        ("GET", "/api/vacancies?", listing(cards)),
+        ("GET", "/api/vacancies/712-",
+         FakeResponse(200, rest_detail_raw(712, created_at=stamp, updated_at=stamp))),
+    ]
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, contacts_policy="free_only")
+    details = asyncio.run(mon.rest_source.fetch_new(
+        since=now - timedelta(minutes=30)))
+    assert [d.card.vacancy_id for d in details] == [712]
+    assert not any("/api/vacancies/711-" in c["url"] for c in sess.calls)
     db.close()
 
 

@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qsl
 
-from ..config import Config, Feed, feed_rest_params
+from ..config import RESOLVE_ONLY_SOURCES, Config, Feed, feed_rest_params
 from ..db import Database
 from ..hirify_rest import (
     HirifyApiError, HirifyRestClient, VacancyCard, VacancyDetail, _join_names,
@@ -79,6 +79,7 @@ class HirifyRestSource:
         filters = self._feed_filters(feed)
         cards = await asyncio.to_thread(self.client.recent, None, **filters)
         self._last_listing_ts = time.monotonic()
+        cards = self._apply_source_policy(cards)
         log.debug("Каталог hirify: %d карточек (фильтры: %s)", len(cards), filters or "—")
 
         since_ts = since.timestamp() if since else 0.0
@@ -108,6 +109,36 @@ class HirifyRestSource:
         return details
 
     # ---------------------------------------------------------------- детали
+
+    def _apply_source_policy(self, cards: list[VacancyCard]) -> list[VacancyCard]:
+        """(T4) Приоритет источников каталога — фильтр на клиенте ПОСЛЕ
+        recent() (серверного фильтра по source нет, поле есть в каждой
+        карточке листинга):
+
+        1. source=telegram — целевое ведро: контакты бесплатны (free_vacancy);
+        2. source=hirify/ru/ru_global — свои/партнёрские, контакт часто есть
+           (именно на них тратятся бережёные free_attempt);
+        3. scout/global — «платное море» карьерных url (контакт и так в
+           apply_url): при CONTACTS_POLICY=free_only не читаем ВООБЩЕ (даже
+           detail не открываем), при free_then_resolve пускаем в конец
+           очереди — контакт только резолвом, не через /contacts.
+
+        Пусто после фильтра — норма, а не ошибка: следующий проход увидит
+        новые карточки своего ведра.
+        """
+        if self.cfg.contacts_policy == "free_only":
+            cards = [c for c in cards
+                     if (c.source or "").lower() not in RESOLVE_ONLY_SOURCES]
+
+        def rank(card: VacancyCard) -> int:
+            s = (card.source or "").lower()
+            if s in self.cfg.hirify_free_sources:
+                return 0
+            if s in ("hirify", "ru", "ru_global"):
+                return 1
+            return 2
+
+        return sorted(cards, key=rank)
 
     def _listing_too_often(self) -> bool:
         """Анти-метроном: каталог не чаще раза в HIRIFY_LIST_PERIOD_MIN минут."""
