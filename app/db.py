@@ -61,7 +61,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     status      TEXT NOT NULL DEFAULT 'new',  -- new|sent|skipped_no_contact|failed|fetch_failed|send_failed
     -- rest-эпоха: числовой id вакансии hirify (NULL — легаси/ТГ) и источник
     vacancy_id  INTEGER,
-    source      TEXT NOT NULL DEFAULT ''      -- hirify_rest | tg | '' (легаси-cookie)
+    source      TEXT NOT NULL DEFAULT '',     -- hirify_rest | tg | '' (легаси-cookie)
+    -- бесплатная эпоха контактов: access_type ответа /contacts
+    -- (free_vacancy | free_attempt; NULL — не спрашивали/резолв)
+    access_type TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 
@@ -72,9 +75,28 @@ CREATE TABLE IF NOT EXISTS resolved (
     vacancy_id INTEGER PRIMARY KEY,
     slug       TEXT NOT NULL DEFAULT '',
     contacts   TEXT NOT NULL DEFAULT '[]',
-    source     TEXT NOT NULL DEFAULT '',   -- reveal | resolve
+    source     TEXT NOT NULL DEFAULT '',   -- free_vacancy | free_attempt | resolve | reveal
     score      REAL NOT NULL DEFAULT 0,
     ts         TEXT NOT NULL DEFAULT ''
+);
+
+-- Происхождение каждого контакта (T6): free_vacancy | free_attempt |
+-- resolve — чем именно добыт, независимо от способа кэширования.
+CREATE TABLE IF NOT EXISTS contacts (
+    job_id  INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    value   TEXT NOT NULL,
+    display TEXT NOT NULL DEFAULT '',
+    origin  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_job ON contacts(job_id);
+
+-- Локальный суточный счётчик бесплатных попыток /contacts (ведро
+-- free_attempt, 3/сутки): раны замещают друг друга — чтобы не гадать,
+-- сколько осталось, до первого ответа сервера.
+CREATE TABLE IF NOT EXISTS contact_attempts (
+    day  TEXT PRIMARY KEY,
+    used INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS subscribers (
@@ -144,10 +166,12 @@ class Database:
                 if name not in cols:
                     self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
             # миграция старых баз: rest-эпоха — числовой vacancy_id hirify и
-            # источник записи (hirify_rest | tg | '' = легаси-cookie)
+            # источник записи (hirify_rest | tg | '' = легаси-cookie);
+            # бесплатная эпоха — access_type ответа /contacts (T6)
             for name, ddl in (
                 ("vacancy_id", "INTEGER"),
                 ("source", "TEXT NOT NULL DEFAULT ''"),
+                ("access_type", "TEXT"),
             ):
                 if name not in cols:
                     self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
@@ -230,7 +254,7 @@ class Database:
             row = self.conn.execute(
                 "SELECT job_id, slug, url, title, company, salary, tg_contacts,"
                 " attempts, first_seen, sent_at, status, mod_status, payload,"
-                " dedup_hash, chan_msg_id, posted_at, vacancy_id, source"
+                " dedup_hash, chan_msg_id, posted_at, vacancy_id, source, access_type"
                 " FROM jobs WHERE job_id=?",
                 (job_id,),
             ).fetchone()
@@ -426,7 +450,8 @@ class Database:
 
     def save_resolved(self, vacancy_id: int, slug: str, contacts: list,
                       source: str, score: float = 1.0) -> None:
-        """Запомнить контакты вакансии (source: 'reveal' | 'resolve')."""
+        """Запомнить контакты вакансии (source: 'free_vacancy' |
+        'free_attempt' | 'resolve' | 'reveal' — как добыты)."""
         with _LOCK:
             self.conn.execute(
                 "INSERT INTO resolved (vacancy_id, slug, contacts, source, score, ts)"
@@ -441,6 +466,63 @@ class Database:
                 ),
             )
             self.conn.commit()
+
+    def set_job_access_type(self, job_id: int, access_type: str | None) -> None:
+        """(T6) access_type ответа /contacts (free_vacancy | free_attempt):
+        чьё ведро у вакансии — пишем для каждой, где спрашивали."""
+        with _LOCK:
+            self.conn.execute(
+                "UPDATE jobs SET access_type=? WHERE job_id=?",
+                (access_type, job_id),
+            )
+            self.conn.commit()
+
+    def save_contacts(self, job_id: int, contacts: list[dict], origin: str) -> None:
+        """(T6) Контакты вакансии с происхождением origin
+        (free_vacancy | free_attempt | resolve): по строке на контакт —
+        наблюдаемость «чем достаём контакты» без раскрытия кэша."""
+        rows = [
+            (job_id, str(c.get("kind") or ""), str(c.get("value") or ""),
+             str(c.get("display") or ""), origin)
+            for c in contacts or [] if isinstance(c, dict)
+        ]
+        with _LOCK:
+            self.conn.execute("DELETE FROM contacts WHERE job_id=?", (job_id,))
+            if rows:
+                self.conn.executemany(
+                    "INSERT INTO contacts (job_id, kind, value, display, origin)"
+                    " VALUES (?,?,?,?,?)", rows)
+            self.conn.commit()
+
+    def job_contacts(self, job_id: int) -> list[dict]:
+        """(T6) Контакты вакансии из таблицы contacts (kind/value/display/origin)."""
+        with _LOCK:
+            rows = self.conn.execute(
+                "SELECT kind, value, display, origin FROM contacts"
+                " WHERE job_id=? ORDER BY rowid",
+                (job_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def contact_attempts_used(self, day: str) -> int:
+        """(T6) Сколько бесплатных попыток /contacts потратили за day (UTC)."""
+        with _LOCK:
+            row = self.conn.execute(
+                "SELECT used FROM contact_attempts WHERE day=?", (day,)).fetchone()
+        return int(row["used"] or 0) if row else 0
+
+    def bump_contact_attempt(self, day: str) -> int:
+        """(T6) +1 потраченная попытка за day (UTC); возвращает счётчик дня."""
+        with _LOCK:
+            self.conn.execute(
+                "INSERT INTO contact_attempts (day, used) VALUES (?, 1)"
+                " ON CONFLICT(day) DO UPDATE SET used=used+1",
+                (day,),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT used FROM contact_attempts WHERE day=?", (day,)).fetchone()
+        return int(row["used"] or 0) if row else 0
 
     # ---------- модерация публикаций ----------
 

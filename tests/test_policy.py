@@ -364,3 +364,117 @@ def test_pass_log_line_session_expired(caplog):
              if r.getMessage().startswith("hirify pass:")]
     assert len(lines) == 1 and "session=expired" in lines[0]
     db.close()
+
+
+# ------------------------------------------------------------- БД бесплатной эпохи (T6)
+
+def test_access_type_written_for_taken_vacancy():
+    """(T6, критерий 5) access_type ответа /contacts пишется в jobs для
+    каждой взятой вакансии; контакты — в таблице contacts с origin."""
+    routes = fresh_routes([801])
+    sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
+    mon, rest, sess, sync, sender, db = make_free_monitor(routes, sync_routes)
+    asyncio.run(mon.poll_once(source="test"))
+    job = db.get_job(801)
+    assert job["access_type"] == "free_vacancy"
+    # таблица контактов: kind/value/display/origin
+    rows = db.job_contacts(801)
+    assert rows and rows[0]["origin"] == "free_vacancy"
+    assert rows[0]["value"] == "hr_free" and rows[0]["display"] == "@hr_free"
+    # кэш resolved хранит то же происхождение
+    assert db.get_resolved(801)["source"] == "free_vacancy"
+    db.close()
+
+
+def test_resolve_origin_stored_without_access_type():
+    """Резолв: контакты в таблице с origin=resolve; access_type не спрашивали
+    у сервера — остаётся NULL (честно: не знаем)."""
+    routes = fresh_routes([802], source="scout")
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, [], posts_by_channel={
+            "acme_hr_channel": [resolve_post(handle="hr_res", vid=802)]})
+    asyncio.run(mon.poll_once(source="test"))
+    job = db.get_job(802)
+    assert job["access_type"] is None
+    assert db.job_contacts(802)[0]["origin"] == "resolve"
+    assert db.get_resolved(802)["source"] == "resolve"
+    db.close()
+
+
+def test_attempt_spend_counted_in_db_and_survives_restart():
+    """(T6) Потраченная попытка — в contact_attempts (день UTC); новый
+    монитор на той же БД не гадает: подсказка = 3 − потрачено."""
+    from app.monitor import FREE_ATTEMPTS_PER_DAY
+
+    routes = fresh_routes([803], source="hirify")
+    sync_routes = [
+        xsrf_route(),
+        ("POST", "/contacts", SyncResponse(200, {
+            "contacts": [{"type": "telegram", "value": "hr_x"}],
+            "access_type": "free_attempt", "remaining_attempts": 2,
+        })),
+    ]
+    mon, rest, sess, sync, sender, db = make_free_monitor(routes, sync_routes)
+    asyncio.run(mon.poll_once(source="test"))
+    from app.monitor import _utc_today
+    assert db.contact_attempts_used(_utc_today()) == 1
+    # «рестарт» рана на той же БД: подсказка восстановлена из счётчика
+    mon2 = Monitor(mon.client, db, sender, mon.cfg, rest_client=rest)
+    mon2._channels = FakeChannelClient({})
+    assert mon2._free_attempts_left == FREE_ATTEMPTS_PER_DAY - 1
+    # другой день — другой счётчик ( полночь UTC = новые сутки)
+    assert db.contact_attempts_used("2000-01-01") == 0
+    db.close()
+
+
+def test_db_contacts_and_attempts_roundtrip():
+    """Прямой контракт БД: save_contacts перезаписывает контакты вакансии,
+    bump_contact_attempt инкрементирует счётчик дня."""
+    import tempfile
+    from pathlib import Path
+
+    from app.db import Database
+
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_t6_")) / "t.db")
+    db.add_job(900, "dev", "https://hirify.me/jobs/900-dev")
+    db.save_contacts(900, [
+        {"kind": "telegram", "value": "a", "display": "@a"},
+        {"kind": "email", "value": "x@y.z", "display": "x@y.z"},
+    ], "free_attempt")
+    rows = db.job_contacts(900)
+    assert len(rows) == 2 and {r["origin"] for r in rows} == {"free_attempt"}
+    # перезапись — не накопление
+    db.save_contacts(900, [{"kind": "telegram", "value": "b",
+                            "display": "@b"}], "resolve")
+    assert len(db.job_contacts(900)) == 1
+    assert db.job_contacts(900)[0]["origin"] == "resolve"
+    # счётчик попыток: день-ключ
+    assert db.contact_attempts_used("2026-12-05") == 0
+    assert db.bump_contact_attempt("2026-12-05") == 1
+    assert db.bump_contact_attempt("2026-12-05") == 2
+    assert db.contact_attempts_used("2026-12-05") == 2
+    assert db.contact_attempts_used("2026-12-06") == 0
+    # access_type пишется и чистится
+    db.set_job_access_type(900, "free_attempt")
+    assert db.get_job(900)["access_type"] == "free_attempt"
+    db.set_job_access_type(900, None)
+    assert db.get_job(900)["access_type"] is None
+    db.close()
+
+
+def test_cached_contacts_json_carries_origin():
+    """cached_as_json/contacts_from_cached: origin переживает круг через БД
+    (kind/value/display/origin — формат T6)."""
+    from app.parsing import TGContact
+    from app.resolver import cached_as_json, contacts_from_cached
+
+    tg = [TGContact("username", "hr", "@hr", "https://t.me/hr", "free_attempt")]
+    js = cached_as_json(tg)
+    assert js[0]["origin"] == "free_attempt"
+    back = contacts_from_cached(js)
+    assert back[0].source == "free_attempt"
+    assert (back[0].value, back[0].display) == ("hr", "@hr")
+    # легаси-записи без origin — как раньше (источник «cached»)
+    legacy = contacts_from_cached([{"kind": "username", "value": "old",
+                                    "display": "@old", "url": ""}])
+    assert legacy[0].source == "cached"

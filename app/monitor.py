@@ -126,9 +126,11 @@ class Monitor:
         self._auth_day = int(self._load_ts("auth_views_count"))
         self._auth_day_date = (self.db.get_setting("auth_views_date") or "").strip()
         # бесплатные попытки /contacts (3/сутки): подсказка в памяти, истина —
-        # remaining_attempts ответа; сброс в полночь UTC (T6 добавит БД-счётчик)
+        # remaining_attempts ответа; сброс в полночь UTC. Локальный счётчик —
+        # в БД (T6): раны замещают друг друга, чтобы не гадать, сколько осталось
         self._attempts_day = _utc_today()
-        self._free_attempts_left = FREE_ATTEMPTS_PER_DAY
+        self._free_attempts_left = max(
+            0, FREE_ATTEMPTS_PER_DAY - self.db.contact_attempts_used(self._attempts_day))
         # «эпизод» протухшей сессии: до смены cookie повторных алертов нет,
         # /contacts не дёргаем вовсе (HirifySessionExpired без сети)
         self._session_alerted_cookie = ""
@@ -424,6 +426,8 @@ class Monitor:
         # 1. Бесплатное ведро: безлимит, берём всегда.
         if job.source in self.cfg.hirify_free_sources:
             res = await self._contacts_call(job, stats)
+            if res is not None and res.access_type:
+                self.db.set_job_access_type(job.card.vacancy_id, res.access_type)
             if res is not None and res.contacts:
                 self._store_contacts(job, res.contacts, "free_vacancy",
                                      "contacts_free", stats)
@@ -448,6 +452,10 @@ class Monitor:
 
         if self._free_attempts_left > self.cfg.contacts_min_attempts:
             res = await self._contacts_call(job, stats)
+            # попытка потрачена даже при пустом ответе — локальный счётчик (T6)
+            self.db.bump_contact_attempt(self._attempts_day)
+            if res is not None and res.access_type:
+                self.db.set_job_access_type(job.card.vacancy_id, res.access_type)
             if res is not None and res.exhausted:
                 self._free_attempts_left = 0
                 stats["attempts_exhausted"] += 1
@@ -502,12 +510,13 @@ class Monitor:
     def _store_contacts(self, job, found: tuple, origin: str,
                         stat_key: str, stats: dict) -> None:
         """Материализовать добытые через /contacts контакты: на вакансию
-        (job.contacts → карточка «Написать рекрутеру»), в кэш БД (это ведро
-        больше не дёргаем) и в статистику прохода."""
+        (job.contacts → карточка «Написать рекрутеру»), в кэш и таблицу
+        контактов БД с происхождением origin (T6), в статистику прохода."""
         tg = [c.as_tg(origin) for c in found]
         job.contacts = tg
         self.db.save_resolved(job.card.vacancy_id, job.slug,
                               cached_as_json(tg), origin, 1.0)
+        self.db.save_contacts(job.card.vacancy_id, cached_as_json(tg), origin)
         stats[stat_key] += 1
         stats["prefetch"] += 1
 
@@ -526,6 +535,8 @@ class Monitor:
             job.contacts = resolved
             self.db.save_resolved(job.card.vacancy_id, job.slug,
                                   cached_as_json(resolved), "resolve", score)
+            self.db.save_contacts(job.card.vacancy_id,
+                                  cached_as_json(resolved), "resolve")
             stats["contacts_resolved"] += 1
             stats["prefetch"] += 1
             return True

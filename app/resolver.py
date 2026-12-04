@@ -200,7 +200,7 @@ async def resolve_contacts(detail: VacancyDetail, cfg, channel_client) -> tuple[
 
 
 def contacts_from_cached(raw_list: list) -> list[TGContact]:
-    """Кэш БД (resolved.contacts) → TGContact (kind/value/display/url)."""
+    """Кэш БД (resolved.contacts) → TGContact (kind/value/display/url/origin)."""
     out: list[TGContact] = []
     for c in raw_list or []:
         if not isinstance(c, dict):
@@ -211,13 +211,17 @@ def contacts_from_cached(raw_list: list) -> list[TGContact]:
             continue
         out.append(TGContact(kind, value,
                              str(c.get("display") or value),
-                             str(c.get("url") or ""), "cached"))
+                             str(c.get("url") or ""),
+                             str(c.get("origin") or c.get("source") or "cached")))
     return out
 
 
 def cached_as_json(contacts: list[TGContact]) -> list[dict]:
-    """TGContact → JSON для кэша resolved.contacts (совместимо с jobs.tg_contacts)."""
-    return [{"kind": c.kind, "value": c.value, "display": c.display, "url": c.url}
+    """TGContact → JSON для кэша resolved.contacts и таблицы contacts (T6):
+    kind/value/display + origin — как именно добыт контакт (free_vacancy |
+    free_attempt | resolve | reveal)."""
+    return [{"kind": c.kind, "value": c.value, "display": c.display,
+             "url": c.url, "origin": c.source}
             for c in contacts]
 
 
