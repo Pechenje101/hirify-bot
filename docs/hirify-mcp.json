@@ -1,0 +1,42 @@
+{
+  "_readme": [
+    "MCP-конфиг hirify ДЛЯ ВАШЕГО АГЕНТА (Claude Desktop / Cursor / любой MCP-клиент).",
+    "Боту этот файл НЕ нужен: бот ходит по REST (Bearer HIRIFY_AGENT_KEY) — cron на",
+    "GitHub Actions не сможет пройти OAuth-согласие MCP, поэтому MCP в боте не используется.",
+    "",
+    "Как подключить:",
+    "  1) Вставьте блок mcpServers в конфиг вашего MCP-клиента",
+    "     (Claude Desktop: claude_desktop_config.json; Cursor: .cursor/mcp.json;",
+    "     VS Code: .vscode/mcp.json).",
+    "  2) При первом подключении клиент откроет браузер для OAuth 2.1 (PKCE) —",
+    "     войдите в аккаунт hirify.me и подтвердите доступ. Это делается ОДИН РАЗ",
+    "     человеком — именно поэтому MCP не для крона.",
+    "  3) Скоупы запрашивайте по необходимости: agent:read (поиск/чтение вакансий),",
+    "     agent:reveal (куда откликаться), agent:apply (отправка откликов —",
+    "     необратима и расходует квоту откликов).",
+    "",
+    "Транспорт: Streamable HTTP (POST JSON-RPC 2.0 на url ниже).",
+    "Контракт REST-части и лимиты: docs/hirify-agent-openapi.json в репозитории бота",
+    "(5000 запросов/сутки на аккаунт суммарно; reveal/read/original — отдельные квоты,",
+    "цифры — GET /api/agent/me)."
+  ],
+  "mcpServers": {
+    "hirify": {
+      "type": "http",
+      "url": "https://api.hirify.me/api/mcp",
+      "oauth": {
+        "scopes": ["agent:read", "agent:reveal", "agent:apply"]
+      }
+    }
+  },
+  "mcpServers_minimal_readonly": {
+    "_hint": "Вариант только для чтения (без права откликаться) — если клиент позволяет несколько профилей:",
+    "hirify-readonly": {
+      "type": "http",
+      "url": "https://api.hirify.me/api/mcp",
+      "oauth": {
+        "scopes": ["agent:read"]
+      }
+    }
+  }
+}
