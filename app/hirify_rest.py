@@ -144,7 +144,8 @@ class VacancyCard:
             grades=join_names(raw.get("grades")),
             salary=_salary_from_api(raw.get("salary")),
             source=str(raw.get("source") or ""),
-            contacts_type=str(raw.get("contacts_type") or ""),
+            # бывает и строкой, и списком (detail отдаёт ["telegram"])
+            contacts_type=join_names(raw.get("contacts_type")),
             is_scam=bool(raw.get("is_scam") or raw.get("is_potential_scam") or False),
             can_apply_directly=bool(raw.get("can_apply_directly") or False),
             valid_through=str(raw.get("valid_through") or ""),
@@ -189,7 +190,9 @@ class VacancyDetail:
             text=str(raw.get("text") or ""),
             clear_text=str(raw.get("clear_text") or ""),
             application_channel=str(raw.get("application_channel") or ""),
-            contacts_type=str(raw.get("contacts_type") or card.contacts_type),
+            # бывает и строкой, и списком (detail отдаёт ["telegram"]);
+            # пусто в detail — берём из карточки листинга
+            contacts_type=join_names(raw.get("contacts_type")) or card.contacts_type,
             original_title=str(raw.get("original_title") or ""),
             raw=raw if isinstance(raw, dict) else {},
         )

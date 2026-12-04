@@ -45,6 +45,9 @@ jobs:
           HIRIFY_AGENT_KEY: ${{ secrets.HIRIFY_AGENT_KEY }}
           HIRIFY_SOURCE_MODE: 'rest'
           CONTACTS_MODE: 'reveal'
+          # запасные каналы резолва (анонимно, t.me/s/): если контакт не
+          # «протёк» в публичный текст, ищем исходный пост в этих каналах
+          CONTACTS_RESOLVE_CHANNELS: 'cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,cryptoheadhunter'
           HIRIFY_LIST_PAGES: '2'
           HIRIFY_DAILY_BUDGET: '4500'
           HIRIFY_FEEDS: 'remote,global,crypto'

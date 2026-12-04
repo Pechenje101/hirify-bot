@@ -27,6 +27,13 @@ PLACEHOLDER = "%contact_placeholder%"
 # Минимальная уверенность, чтобы принять резолв (0..1): заголовок обязан
 # совпасть, отпечаток — желательно; иначе рискуем взять контакт чужого поста.
 MIN_SCORE = 0.6
+
+# Окно вокруг плейсхолдера, в котором публичный текст нередко «протекает»:
+# hirify вырезает контакт, но исходный ТГ-пост часто повторяет хэндл строкой
+# ниже («пиши: …\n\n@hr_team»). Берём только это окно — остальной текст
+# вакансии не трогаем (там бывают чужие упоминания, меньше ложных срабатываний).
+PUBLIC_TEXT_WINDOW_BEFORE = 60
+PUBLIC_TEXT_WINDOW_AFTER = 140
 # Сколько каналов максимум обходим за один резолв (application_channel +
 # запасные из CONTACTS_RESOLVE_CHANNELS).
 MAX_CHANNELS = 3
@@ -100,13 +107,60 @@ def _contacts_from_post(text: str, channel_name: str) -> list[TGContact]:
     return out
 
 
+def contacts_from_public_text(detail: VacancyDetail) -> list[TGContact]:
+    """Прямые контакты из ПУБЛИЧНОГО текста карточки (без ключа и каналов).
+
+    Маскировка hirify вырезает контакт в %contact_placeholder%, но исходный
+    ТГ-пост нередко повторяет хэндл строкой ниже (подпись автора, дубль
+    контакта) — и он остаётся в публичном text/clear_text, который сайт
+    отдаёт каждому анонимному посетителю. Разбор — тот же защитный, что у
+    reveal (блок-лист хэндлов и служебных путей); ссылки-«сайты» (kind=link)
+    не берём — это не прямой контакт рекрутера. Смотрим только в окно
+    вокруг плейсхолдера: по структуре поста контакт стоит именно там.
+    """
+    from .hirify_rest import Contact
+
+    text = (detail.clear_text or detail.text or "")
+    idx = text.find(PLACEHOLDER)
+    if idx < 0:
+        return []
+    window = text[max(0, idx - PUBLIC_TEXT_WINDOW_BEFORE):
+                  idx + len(PLACEHOLDER) + PUBLIC_TEXT_WINDOW_AFTER]
+    found: list[Contact] = []
+    _parse_contact_string(window.replace(PLACEHOLDER, " "), found)
+    out: list[TGContact] = []
+    seen: set[tuple[str, str]] = set()
+    for c in found:
+        if c.kind == "link":
+            continue  # сайт-ссылка — не «прямой контакт»
+        key = (c.kind, c.value.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c.as_tg())
+    return out
+
+
 async def resolve_contacts(detail: VacancyDetail, cfg, channel_client) -> tuple[list[TGContact], float]:
-    """Найти исходный пост вакансии в Telegram и достать из него контакт.
+    """Найти прямой контакт вакансии без ключа агента.
+
+    Шаг 0 — публичный текст карточки: маскировка контакта нередко
+    «протекает» (хэндл стоит строкой ниже плейсхолдера) — берём оттуда,
+    это дешевле и надёжнее поиска канала. Шаг 1 — исходный пост в
+    Telegram-канале (application_channel + запасные из
+    CONTACTS_RESOLVE_CHANNELS, не больше MAX_CHANNELS).
 
     Возвращает (контакты, score 0..1). Пусто — не нашли (кнопка «Открыть на
-    hirify» / повтор по нажатию). Каналы: application_channel вакансии +
-    запасные из CONTACTS_RESOLVE_CHANNELS (не больше MAX_CHANNELS).
+    hirify» / повтор по нажатию).
     """
+    # 0) «протёкший» контакт в публичном тексте — уверенность полная:
+    # хэндл стоит в самой карточке, которую сайт отдаёт всем
+    direct = contacts_from_public_text(detail)
+    if direct:
+        log.info("Резолв вакансии %s: контакт найден в публичном тексте карточки",
+                 detail.card.slug)
+        return direct, 1.0
+
     names: list[str] = []
     for raw in (detail.application_channel, cfg.contacts_resolve_channels):
         for part in (raw or "").replace(",", " ").split():
