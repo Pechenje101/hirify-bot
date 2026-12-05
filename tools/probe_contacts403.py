@@ -29,6 +29,17 @@ API = "https://api.hirify.me"
 TEST_SLUG = "1342174-telegram-outreach-manager-igaming"
 
 
+def _parse_cookie(raw: str) -> dict:
+    """«k1=v1; k2=v2» → dict (как делает браузер)."""
+    out: dict = {}
+    for part in raw.replace("\n", " ").split(";"):
+        if "=" in part:
+            k, _, v = part.strip().partition("=")
+            if k and v:
+                out[k] = v
+    return out
+
+
 def section(t: str) -> None:
     print(f"\n===== {t} =====", flush=True)
 
@@ -57,8 +68,37 @@ async def probe_slug(c: httpx.AsyncClient, xsrf: str, slug: str, tag: str) -> No
 async def main() -> int:
     email = os.environ.get("HIRIFY_EMAIL", "")
     password = os.environ.get("HIRIFY_PASSWORD", "")
+    cookie_raw = os.environ.get("HIRIFY_COOKIE", "")
+
+    # 0. Кука из секрета — ровно как бот её использует (без логина)
+    if cookie_raw:
+        section("0. POST /contacts КУКОЙ ИЗ СЕКРЕТА (как бот)")
+        async with httpx.AsyncClient(
+            headers={
+                "User-Agent": UA,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+                "Origin": SITE,
+                "Referer": SITE + "/",
+                "Sec-Fetch-Site": "same-site",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            },
+            cookies=_parse_cookie(cookie_raw),
+            follow_redirects=True, timeout=40.0,
+        ) as c0:
+            xsrf0 = unquote(c0.cookies.get("XSRF-TOKEN", ""))
+            if not xsrf0:
+                r0 = await c0.get(f"{API}/sanctum/csrf-cookie")
+                xsrf0 = unquote(c0.cookies.get("XSRF-TOKEN", ""))
+                print(f"  XSRF довзят: HTTP {r0.status_code}")
+            await probe_slug(c0, xsrf0, TEST_SLUG, "секрет-кука")
+
     if not email or not password:
-        raise SystemExit("нет HIRIFY_EMAIL/HIRIFY_PASSWORD")
+        if not cookie_raw:
+            raise SystemExit("нет ни HIRIFY_EMAIL/HIRIFY_PASSWORD, ни HIRIFY_COOKIE")
+        print("\nГОТОВО (без логина — только кука из секрета).")
+        return 0
 
     async with httpx.AsyncClient(
         headers={

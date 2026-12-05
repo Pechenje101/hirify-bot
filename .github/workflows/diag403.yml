@@ -21,4 +21,5 @@ jobs:
         env:
           HIRIFY_EMAIL: ${{ secrets.HIRIFY_EMAIL }}
           HIRIFY_PASSWORD: ${{ secrets.HIRIFY_PASSWORD }}
+          HIRIFY_COOKIE: ${{ secrets.HIRIFY_COOKIE }}
         run: python tools/probe_contacts403.py
