@@ -1,0 +1,24 @@
+name: diag403
+
+# Диагностика 403 на POST /api/vacancies/{slug}/contacts: логин по кредам,
+# состояние аккаунта, каталог и 2-3 пробных POST. Значения контактов
+# не печатаются (только типы/количества). Запуск вручную.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt httpx
+      - name: Диагностика POST /contacts (403)
+        env:
+          HIRIFY_EMAIL: ${{ secrets.HIRIFY_EMAIL }}
+          HIRIFY_PASSWORD: ${{ secrets.HIRIFY_PASSWORD }}
+        run: python tools/probe_contacts403.py
