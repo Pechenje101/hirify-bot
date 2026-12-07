@@ -95,21 +95,22 @@ async def main() -> int:
             print(f"  {label:<38} -> HTTP 200, {len(items)} шт; "
                   f"source={dict(srcs)}; contacts_type={dict(cts)}")
 
-        section("3. POST /contacts на НЕ-telegram источнике с tg-контактом")
-        # ищем кандидата в 3 страницах: source != telegram, contacts_type
-        # содержит telegram
+        section("3. POST /contacts на НЕ-telegram источнике из прямой выдачи")
+        # contact_types=telegram возвращает и не-telegram источники
+        # (verified ~13%, изредка scout): бесплатны ли их контакты?
         cand = None
-        for page in (1, 2, 3):
-            _, items, _ = await fetch_page(c, {"page": page})
+        for page in (1, 2):
+            _, items, _ = await fetch_page(
+                c, {"page": page, "contact_types": "telegram"})
             for it in items:
-                if _src(it) not in ("telegram", "") and "telegram" in _ctypes(it):
+                if _src(it) not in ("telegram", "", "?"):
                     cand = it
                     break
             if cand:
                 break
         if not cand:
-            print("  кандидата нет на страницах 1-3 — не-telegram источники "
-                  "без прямых контактов (фильтр по source достаточен)")
+            print("  кандидата нет — прямая выдача только telegram (фильтр "
+                  "по source достаточен)")
         else:
             print(f"  кандидат: source={_src(cand)} contacts_type={_ctypes(cand)} "
                   f"slug={str(cand.get('slug'))[:50]}")
