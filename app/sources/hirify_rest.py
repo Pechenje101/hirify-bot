@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qsl
 
-from ..config import RESOLVE_ONLY_SOURCES, Config, Feed, feed_rest_params
+from ..config import Config, Feed, feed_rest_params
 from ..db import Database
 from ..hirify_rest import (
     HirifyApiError, HirifyRestClient, VacancyCard, VacancyDetail, _join_names,
@@ -77,6 +77,15 @@ class HirifyRestSource:
                       time.monotonic() - (self._last_listing_ts or 0.0))
             return []
         filters = self._feed_filters(feed)
+        # (T4+) «просим только то, у чего контакт достаётся бесплатно»:
+        # серверный фильтр каталога. Живая проверка 07.12: contact_types=
+        # telegram действительно фильтрует листинг по прямым контактам
+        # (все 15 слотов страницы — source=telegram); параметры source= и
+        # only_direct_contact сервер молча игнорирует. Без фильтра страница
+        # каталога — «платное море» scout (~93%), и бесплатное ведро тонет
+        # в нём: свежие telegram-вакансии уходили за пределы 2 страниц.
+        if self.cfg.contacts_policy == "free_only":
+            filters.setdefault("contact_types", "telegram")
         cards = await asyncio.to_thread(self.client.recent, None, **filters)
         self._last_listing_ts = time.monotonic()
         cards = self._apply_source_policy(cards)
@@ -116,19 +125,23 @@ class HirifyRestSource:
         карточке листинга):
 
         1. source=telegram — целевое ведро: контакты бесплатны (free_vacancy);
-        2. source=hirify/ru/ru_global — свои/партнёрские, контакт часто есть
-           (именно на них тратятся бережёные free_attempt);
+        2. source=hirify/ru/ru_global — свои/партнёрские, контакт стоит
+           free_attempt (бережёные 3/сутки);
         3. scout/global — «платное море» карьерных url (контакт и так в
-           apply_url): при CONTACTS_POLICY=free_only не читаем ВООБЩЕ (даже
-           detail не открываем), при free_then_resolve пускаем в конец
-           очереди — контакт только резолвом, не через /contacts.
+           apply_url).
 
-        Пусто после фильтра — норма, а не ошибка: следующий проход увидит
-        новые карточки своего ведра.
+        CONTACTS_POLICY=free_only — «просим вакансии только те, у которых
+        контакт достаётся бесплатно»: после серверного фильтра
+        contact_types=telegram (см. fetch_new) здесь страховка — держим
+        ТОЛЬКО бесплатное ведро (hirify_free_sources); платные источники
+        (scout/global/hirify/ru/ru_global) не открываются вовсе, даже
+        detail: их контакт без траты попыток не достать, а попытки не
+        тратим. Пусто после фильтра — норма, а не ошибка: следующий проход
+        увидит новые карточки своего ведра.
         """
         if self.cfg.contacts_policy == "free_only":
-            cards = [c for c in cards
-                     if (c.source or "").lower() not in RESOLVE_ONLY_SOURCES]
+            free = {s.lower() for s in self.cfg.hirify_free_sources}
+            cards = [c for c in cards if (c.source or "").lower() in free]
 
         def rank(card: VacancyCard) -> int:
             s = (card.source or "").lower()

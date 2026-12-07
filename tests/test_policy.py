@@ -1,11 +1,14 @@
 """Тесты политики контактов бесплатной эпохи (T3/T4) на уровне монитора:
 
   · source=telegram → POST /contacts (безлимитное ведро);
-  · source=scout при CONTACTS_POLICY=free_only → мимо вообще (даже detail
-    не открывается: фильтр на клиенте, сразу после recent());
+  · CONTACTS_POLICY=free_only — «просим только то, у чего контакт бесплатен»:
+    каталог ходит с серверным фильтром contact_types=telegram, клиент держит
+    только бесплатное ведро; scout/global/hirify/ru/ru_global выкидываются
+    ещё до detail (кнопочных карточек от платных источников нет вовсе);
   · source=scout при free_then_resolve → контакт ТОЛЬКО резолвом, /contacts
     не дёргается вовсе;
-  · свой источник (hirify/ru/ru_global) при free_only → skip_paid_source;
+  · свой источник (hirify/ru/ru_global) при free_then_resolve → бережёные
+    free_attempt (3/сутки);
   · contacts_type=["url"] → попытка не тратится (карьерная ссылка и так в
     apply_url).
 
@@ -224,18 +227,88 @@ def test_scout_free_then_resolve_takes_contact_via_resolve_only():
 
 # ------------------------------------------------------- свои источники / политика
 
-def test_own_source_free_only_marks_skip_paid_source():
-    """source=hirify (свой, платное ведро) + free_only: skip_paid_source,
-    попытки не тратятся, карточка уходит с кнопкой (резолв не ищем)."""
+def test_own_source_free_only_goes_nowhere():
+    """source=hirify (свой, платное ведро) + free_only: «просим только то,
+    у чего контакт бесплатен» — карточка выкидывается источником ещё ДО
+    detail (как scout): ни открытия, ни /contacts, ни доставки, ни БД.
+    Кнопочных карточек от платных источников больше нет в принципе."""
     routes = fresh_routes([505], source="hirify")
     sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
     mon, rest, sess, sync, sender, db = make_free_monitor(
         routes, sync_routes, contacts_policy="free_only")
     stats = asyncio.run(mon.poll_once(source="test"))
-    assert stats["skip_paid_source"] == 1
+    assert stats["total"] == 0
+    assert not any("/api/vacancies/505-" in c["url"] for c in sess.calls)
     assert contacts_posts(sync) == []
-    assert stats["sent"] == 1 and stats["button"] == 1
-    assert not sender.vacancies[0].has_direct_contact
+    assert sender.vacancies == []
+    assert stats["button"] == 0
+    assert db.get_job(505) is None
+    db.close()
+
+
+def test_free_only_catalog_requests_direct_contact_filter():
+    """free_only: каталог ПРОСИТ только вакансии с прямым контактом —
+    листинг уходит с параметром contact_types=telegram (живая проверка
+    07.12: фильтрует по source=telegram, все 15 слотов страницы)."""
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_hirify_rest import card_raw, listing
+
+    now = datetime.now(timezone.utc)
+    stamp = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    cards = [card_raw(515, source="telegram", created_at=stamp, updated_at=stamp)]
+    routes = [
+        ("GET", "/api/vacancies?", listing(cards)),
+        ("GET", "/api/vacancies/515-",
+         FakeResponse(200, rest_detail_raw(515, created_at=stamp, updated_at=stamp))),
+    ]
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, contacts_policy="free_only")
+    asyncio.run(mon.rest_source.fetch_new(since=now - timedelta(minutes=30)))
+    listing_calls = [c for c in sess.calls if c["url"].endswith("/api/vacancies")]
+    assert listing_calls, "листинг не запрашивался"
+    assert all(c["params"].get("contact_types") == "telegram"
+               for c in listing_calls)
+    # а без free_only параметр не добавляется (wide-режим не меняет запрос)
+    mon2, rest2, sess2, sync2, sender2, db2 = make_free_monitor(routes)
+    asyncio.run(mon2.rest_source.fetch_new(since=now - timedelta(minutes=30)))
+    listing2 = [c for c in sess2.calls if c["url"].endswith("/api/vacancies")]
+    assert all("contact_types" not in c["params"] for c in listing2)
+    db.close()
+    db2.close()
+
+
+def test_free_only_keeps_only_free_bucket_cards():
+    """free_only: клиентский фильтр-страховка — из листинга (даже если
+    серверный фильтр что-то пропустил) остаются только карточки
+    бесплатного ведра (hirify_free_sources); scout/global/hirify/ru/
+    ru_global не открываются вовсе."""
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_hirify_rest import card_raw, listing
+
+    now = datetime.now(timezone.utc)
+    stamp = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    mixed = [
+        card_raw(721, source="telegram", created_at=stamp, updated_at=stamp),
+        card_raw(722, source="scout", created_at=stamp, updated_at=stamp),
+        card_raw(723, source="hirify", created_at=stamp, updated_at=stamp),
+        card_raw(724, source="ru", created_at=stamp, updated_at=stamp),
+        card_raw(725, source="ru_global", created_at=stamp, updated_at=stamp),
+        card_raw(726, source="global", created_at=stamp, updated_at=stamp),
+    ]
+    routes = [("GET", "/api/vacancies?", listing(mixed))]
+    for vid in (721, 722, 723):
+        routes.append(("GET", f"/api/vacancies/{vid}-",
+                       FakeResponse(200, rest_detail_raw(vid, created_at=stamp,
+                                                         updated_at=stamp))))
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, contacts_policy="free_only")
+    details = asyncio.run(mon.rest_source.fetch_new(
+        since=now - timedelta(minutes=30)))
+    assert [d.card.vacancy_id for d in details] == [721]
+    assert not any(f"/api/vacancies/{v}-" in c["url"] for c in sess.calls
+                   for v in (722, 723))
     db.close()
 
 
