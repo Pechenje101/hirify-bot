@@ -19,6 +19,7 @@ SLUGS = [
     "1556080-senior-ai-engineer-golang",
     "1551445-head-of-psp-igaming",
     "1551167-kopiraiter-igaming",
+    "1557611-data-analyst-user-acquisition",
 ]
 
 
