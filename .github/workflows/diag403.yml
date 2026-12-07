@@ -23,3 +23,5 @@ jobs:
           HIRIFY_PASSWORD: ${{ secrets.HIRIFY_PASSWORD }}
           HIRIFY_COOKIE: ${{ secrets.HIRIFY_COOKIE }}
         run: python tools/probe_contacts403.py
+      - name: Почему карточки уходят с кнопкой (source/contacts_type)
+        run: python tools/probe_button_cards.py
