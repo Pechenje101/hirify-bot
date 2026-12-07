@@ -108,10 +108,30 @@ class Monitor:
         # прошлый проход фида — из БД (переживает эстафету ранов): от него
         # считается граница свежести вакансий
         self._last_poll_ts = self._load_ts("last_poll_ts")
-        # пауза после флага автоматизации — из БД (переживает замещение ранов)
+        # пауза после флага автоматизации — из БД (переживает замещение ранов).
+        # Флаг относится к АККАУНТУ: смена cookie (ротация auth-воркфлоу /
+        # /setcookie) — чистая история: эскалация и пауза сбрасываются, чтобы
+        # свежий аккаунт не молчал сутки из-за прошлого.
         self._automation_until = self._load_ts("automation_until")
         self._automation_flag_count = int(self._load_ts("automation_flags"))
         self._automation_last_flag = self._load_ts("automation_last_flag")
+        if self._automation_flag_count:
+            flagged_fp = (self.db.get_setting("automation_cookie_fp") or "").strip()
+            cur_cookie = getattr(self.client, "cookie", "") or ""
+            cur_fp = self._cookie_fp(cur_cookie) if cur_cookie else ""
+            # памяти «чей флаг» нет (до этой ревизии) или она указывает на
+            # ДРУГОЙ аккаунт — считаем флаг чужим: свежая кука начинает с
+            # чистой истории (цена ошибки — один лишний 403, не сутки тишины)
+            if cur_fp and (not flagged_fp or flagged_fp != cur_fp):
+                log.info("Смена cookie hirify: сбрасываю память флага "
+                         "автоматизации прошлого аккаунта (флагов было %d)",
+                         self._automation_flag_count)
+                self._automation_until = 0.0
+                self._automation_flag_count = 0
+                self._automation_last_flag = 0.0
+                for key in ("automation_until", "automation_flags",
+                            "automation_last_flag"):
+                    self.db.set_setting(key, "0")
         # legacy-БД (до ревизии с памятью эскалации) не хранила время флага:
         # прикидываем его по паузе (until ≈ момент флага + ступень(count)).
         # Лучше считать флаг «недавним», чем «давним» — лестница эскалации
@@ -485,6 +505,12 @@ class Monitor:
         if not self.client.has_cookie:
             log.debug("vacancy %s: /contacts без cookie невозможен — резолв", job.slug)
             return None
+        if self.automation_left_sec > 0:
+            # пауза флага ЭТОГО аккаунта ещё действует: в сеть не ходим —
+            # каждый POST по помеченному аккаунту лишь подтверждает флаг
+            log.debug("vacancy %s: /contacts на паузе флага (ещё %.0f мин) — резолв",
+                      job.slug, self.automation_left_sec / 60)
+            return None
         if self._session_expired_cookie and self._session_expired_cookie == self.client.cookie:
             # сессия уже известна как протухшая (до /setcookie): в сеть не
             # ходим, наверх — вакансия ждёт свежей сессии (fetch_failed)
@@ -570,6 +596,11 @@ class Monitor:
             texts.SESSION_EXPIRED_HINT,
         )
 
+    @staticmethod
+    def _cookie_fp(cookie: str) -> str:
+        """Отпечаток cookie (sha1/16) — ключ памяти «какой аккаунт во флаге»."""
+        return hashlib.sha1((cookie or "").encode()).hexdigest()[:16]
+
     def _warn_automation_flagged(self) -> None:
         """Алерт: hirify пометил аккаунт automation_detected — /contacts
         закрыт, контакты деградировали до резолва. ОДИН раз на куку:
@@ -578,10 +609,12 @@ class Monitor:
         cookie = self.client.cookie
         if not cookie:
             return
-        fp = hashlib.sha1(cookie.encode()).hexdigest()[:16]
+        fp = self._cookie_fp(cookie)
         if self.db.get_setting("automation_alerted_fp", "") == fp:
             return
         self.db.set_setting("automation_alerted_fp", fp)
+        # память «флаг у ЭТОГО аккаунта» — для сброса эскалации при ротации
+        self.db.set_setting("automation_cookie_fp", fp)
         from . import texts
 
         self._fire_and_forget_text(

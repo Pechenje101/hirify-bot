@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import tempfile
+import time
 from pathlib import Path
 
 from app.config import Config
@@ -35,7 +37,7 @@ COOKIE = "hirifyme_session=abc; XSRF-TOKEN=tok%3D"
 
 
 def make_free_monitor(routes=None, sync_routes=None, *, cookie: str = COOKIE,
-                      posts_by_channel=None, **cfg_over):
+                      posts_by_channel=None, seed_settings=None, **cfg_over):
     """Монитор БЕЗ ключа Agent API (бесплатный аккаунт, эпоха /contacts):
     cookie-клиент обслуживает фейковая синхронная сессия."""
     cfg = Config(bot_token="x")
@@ -62,6 +64,8 @@ def make_free_monitor(routes=None, sync_routes=None, *, cookie: str = COOKIE,
     tmpdir = tempfile.mkdtemp(prefix="hirify_policy_")
     db = Database(Path(tmpdir) / "t.db")
     db.add_subscriber(1, "@tester")
+    for k, v in (seed_settings or {}).items():
+        db.set_setting(k, v)
     sender = FakeSender()
     mon = Monitor(client, db, sender, cfg, rest_client=rest)
     mon._channels = FakeChannelClient(posts_by_channel)
@@ -222,6 +226,65 @@ def test_scout_free_then_resolve_takes_contact_via_resolve_only():
     assert stats["contacts_attempt"] == 0
     assert contacts_posts(sync) == []              # /contacts не дёргали
     assert sender.vacancies[0].primary_contact.value == "hr_from_channel"
+    db.close()
+
+
+# ------------------------------------------------------- флаг автоматизации
+
+def test_contacts_respects_automation_pause():
+    """Пауза флага ЭТОГО аккаунта действует: /contacts не дёргаем вовсе
+    (каждый POST по помеченному аккаунту лишь подтверждает флаг) —
+    контакт сразу резолвом."""
+    routes = fresh_routes([508])
+    sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, sync_routes,
+        posts_by_channel={"acme_hr_channel": [resolve_post(vid=508)]})
+    mon._automation_until = time.time() + 3600  # пауза активна
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert contacts_posts(sync) == []               # POST не делали
+    assert stats["contacts_resolved"] == 1          # достали резолвом
+    assert stats["contacts_free"] == 0
+    db.close()
+
+
+def test_cookie_rotation_resets_automation_memory():
+    """Смена cookie (ротация auth-воркфлоу) — чистая история: пауза и
+    эскалация флага ПРОШЛОГО аккаунта не глушат /contacts нового —
+    аккаунт №3 после флага аккаунта №2 не должен молчать сутки."""
+    old_fp = hashlib.sha1(b"old-dead-cookie").hexdigest()[:16]
+    routes = fresh_routes([509])
+    sync_routes = [xsrf_route(), ("POST", "/contacts", free_vacancy_response())]
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        routes, sync_routes,
+        seed_settings={
+            "automation_flags": "8",
+            "automation_until": str(int(time.time() + 86400)),
+            "automation_last_flag": str(int(time.time() - 60)),
+            "automation_cookie_fp": old_fp,
+        })
+    assert mon._automation_flag_count == 0          # память сброшена на старте
+    assert mon.automation_left_sec == 0.0
+    stats = asyncio.run(mon.poll_once(source="test"))
+    assert stats["contacts_free"] == 1              # /contacts работает сразу
+    assert len(contacts_posts(sync)) == 1
+    assert sender.vacancies[0].has_direct_contact
+    db.close()
+
+
+def test_same_cookie_keeps_automation_memory():
+    """Пауза относится к ТОЙ ЖЕ куке — сброса нет: память эскалации
+    переживает рестарт рана (замещение ранов не обнуляет лестницу)."""
+    cur_fp = hashlib.sha1(COOKIE.encode()).hexdigest()[:16]
+    mon, rest, sess, sync, sender, db = make_free_monitor(
+        seed_settings={
+            "automation_flags": "3",
+            "automation_until": str(int(time.time() + 480 * 60)),
+            "automation_last_flag": str(int(time.time() - 60)),
+            "automation_cookie_fp": cur_fp,
+        })
+    assert mon._automation_flag_count == 3          # память на месте
+    assert mon.automation_left_sec > 0
     db.close()
 
 
