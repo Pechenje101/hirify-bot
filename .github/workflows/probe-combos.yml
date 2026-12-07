@@ -18,3 +18,5 @@ jobs:
         run: pip install -r requirements.txt
       - name: Комбинации фильтров каталога (free_only)
         run: python tools/probe_feed_combos.py
+      - name: Хитрейт анонимных путей контактов (T0 + лендинг)
+        run: python tools/probe_anon_hits.py
