@@ -53,20 +53,36 @@ async def main() -> int:
                 continue
             # --- T0: публичный detail + окно вокруг плейсхолдера
             t0 = []
+            desc_len = -1
+            has_placeholder = False
+            window_txt = ""
             r = await c.get(f"{API}/api/vacancies/{slug}")
             if r.status_code == 200:
                 from app.hirify_rest import VacancyDetail
                 try:
                     detail = VacancyDetail.from_raw(r.json() or {})
+                    body = detail.clear_text or detail.text or ""
+                    desc_len = len(body)
+                    idx = body.find("%contact_placeholder%")
+                    has_placeholder = idx >= 0
+                    if has_placeholder:
+                        window_txt = body[max(0, idx - 40):
+                                          idx + 60].replace("\n", " ")
                     t0 = contacts_from_public_text(detail)
                 except Exception as e:  # noqa: BLE001
                     print(f"  {slug[:44]}: detail не разобрался: {e}")
             # --- ЛЕНДИНГ: публичная страница + parse_job_page
             lp = []
+            lp_raw = -1
+            lp_hidden = None
+            lp_kontakt = False
             r = await c.get(f"{SITE}/jobs/{slug}")
             if r.status_code == 200:
                 try:
                     v = parse_job_page(r.text, f"{SITE}/jobs/{slug}")
+                    lp_raw = len(v.contacts)
+                    lp_hidden = v.contacts_hidden
+                    lp_kontakt = "онтакт" in (v.description or "")
                     lp = [ct for ct in v.contacts if ct.is_personal
                           or ct.kind == "channel"]
                 except Exception as e:  # noqa: BLE001
@@ -75,8 +91,13 @@ async def main() -> int:
             t0_hits += bool(t0)
             landing_hits += bool(lp)
             either += got
-            print(f"  [{src:<8}] {slug[:46]:<48} T0={len(t0)} "
-                  f"лендинг={len(lp)} {'✓' if got else '— мимо'}")
+            print(f"  [{src:<8}] {slug[:40]:<42} T0={len(t0)} лендинг={len(lp)}"
+                  f"{'✓' if got else ' —'}"
+                  f" | detail:{desc_len}симв placeholder={has_placeholder}"
+                  f" | лендинг: raw={lp_raw} hidden={lp_hidden}"
+                  f" «онтакт»вОписании={lp_kontakt}")
+            if has_placeholder and not t0:
+                print(f"      окно: …{window_txt[:100]}…")
             await asyncio.sleep(1.0)
     n = max(1, len(items))
     print(f"\nИТОГО на {len(items)}: T0 {t0_hits} ({t0_hits / n:.0%}) | "
