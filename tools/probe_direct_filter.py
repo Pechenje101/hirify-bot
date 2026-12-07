@@ -4,20 +4,16 @@
   1. Какие source × contacts_type живут в каталоге (3 страницы, публично)?
   2. Поддерживает ли GET /api/vacancies серверные фильтры
      contact_types / only_direct_contact / source? (как лендинги сайта)
-  3. POST /contacts на карточке НЕ-telegram источника с contacts_type
-     [telegram …]: access_type=free_vacancy (бесплатно) или free_attempt?
 
-POST в конце и один: при исчерпанных попытках платный ответ — 403 без
-траты; бесплатный ответ ничего не стоит. Значения контактов не печатаем.
+Только GET, без логинов и POST /contacts: логины с IP ранниров — главный
+подозреваемый во флаге automation_detected у второго аккаунта.
 """
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from collections import Counter
 from pathlib import Path
-from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -94,50 +90,6 @@ async def main() -> int:
             cts = Counter(_ctypes(i) for i in items)
             print(f"  {label:<38} -> HTTP 200, {len(items)} шт; "
                   f"source={dict(srcs)}; contacts_type={dict(cts)}")
-
-        section("3. POST /contacts на НЕ-telegram источнике из прямой выдачи")
-        # contact_types=telegram возвращает и не-telegram источники
-        # (verified ~13%, изредка scout): бесплатны ли их контакты?
-        cand = None
-        for page in (1, 2):
-            _, items, _ = await fetch_page(
-                c, {"page": page, "contact_types": "telegram"})
-            for it in items:
-                if _src(it) not in ("telegram", "", "?"):
-                    cand = it
-                    break
-            if cand:
-                break
-        if not cand:
-            print("  кандидата нет — прямая выдача только telegram (фильтр "
-                  "по source достаточен)")
-        else:
-            print(f"  кандидат: source={_src(cand)} contacts_type={_ctypes(cand)} "
-                  f"slug={str(cand.get('slug'))[:50]}")
-            # сессия: логин по кредам (кука бота недоступна из diag-рана)
-            email = os.environ.get("HIRIFY_EMAIL", "")
-            password = os.environ.get("HIRIFY_PASSWORD", "")
-            if email and password:
-                await c.get(f"{API}/sanctum/csrf-cookie")
-                xsrf = unquote(c.cookies.get("XSRF-TOKEN", ""))
-                r = await c.post(f"{API}/auth/login",
-                                 json={"email": email, "password": password},
-                                 headers={"X-XSRF-TOKEN": xsrf} if xsrf else {})
-                print(f"  login -> HTTP {r.status_code}")
-                xsrf = unquote(c.cookies.get("XSRF-TOKEN", "")) or xsrf
-                slug = str(cand.get("slug") or "")
-                r = await c.post(f"{API}/api/vacancies/{slug}/contacts",
-                                 headers={"X-XSRF-TOKEN": xsrf} if xsrf else {})
-                print(f"  POST contacts -> HTTP {r.status_code}")
-                if r.status_code == 200:
-                    d = r.json() or {}
-                    print(f"  access_type={d.get('access_type')!r} "
-                          f"remaining={d.get('remaining_attempts')!r} "
-                          f"типы={sorted({str(x.get('type')) for x in (d.get('contacts') or []) if isinstance(x, dict)})}")
-                else:
-                    print(f"  тело: {(r.text or '')[:200]!r}")
-            else:
-                print("  нет HIRIFY_EMAIL/PASSWORD — пропуск")
 
     print("\nГОТОВО.")
     return 0

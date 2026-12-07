@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import time
@@ -499,6 +500,7 @@ class Monitor:
             return ContactsResult((), None, 0, exhausted=True)
         except HirifyAutomationError as e:
             minutes = self.register_automation_hit(e, [])
+            self._warn_automation_flagged()
             log.warning("vacancy %s: /contacts поймал флаг автоматизации — пауза %d мин, дальше резолв",
                         job.slug, minutes)
             return None
@@ -566,6 +568,25 @@ class Monitor:
         self._fire_and_forget_text(
             self._ops_recipients(self.db.subscriber_settings()),
             texts.SESSION_EXPIRED_HINT,
+        )
+
+    def _warn_automation_flagged(self) -> None:
+        """Алерт: hirify пометил аккаунт automation_detected — /contacts
+        закрыт, контакты деградировали до резолва. ОДИН раз на куку:
+        отпечаток куки хранится в БД (переживает замещение ранов), ротация
+        auth-воркфлоу даёт новую куку — алерт снова разрешён."""
+        cookie = self.client.cookie
+        if not cookie:
+            return
+        fp = hashlib.sha1(cookie.encode()).hexdigest()[:16]
+        if self.db.get_setting("automation_alerted_fp", "") == fp:
+            return
+        self.db.set_setting("automation_alerted_fp", fp)
+        from . import texts
+
+        self._fire_and_forget_text(
+            self._ops_recipients(self.db.subscriber_settings()),
+            texts.AUTOMATION_FLAG_HINT,
         )
 
     def _reset_attempts_day_if_due(self) -> None:

@@ -1,18 +1,15 @@
-"""Диагностика 403 на POST /api/vacancies/{slug}/contacts.
+"""Диагностика 403/200 на POST /api/vacancies/{slug}/contacts.
 
-Запускается на GitHub Actions (diag403.yml): логин по HIRIFY_EMAIL/
-HIRIFY_PASSWORD, затем POST /contacts на тестовый слог ноября и на 2-3
-свежих слога из каталога. Печатаем статусы, тела ошибок и access_type —
-значения контактов НЕ печатаем (только количество и типы).
+Работает ТОЛЬКО кукой из секрета HIRIFY_COOKIE — ровно как бот, БЕЗ
+логина: повторные логины с IP ранниров GitHub Actions — главный
+подозреваемый во флаге automation_detected у аккаунтов.
 
-Цель: понять, какой из видов 403 мы получаем (No free attempts /
-Premium / automation / вакансия закрыта) и работает ли свежая сессия
-на свежих вакансиях.
+Цель: жива ли сессия (200 + access_type) или помечена (403
+automation_detected / No free attempts). Значения контактов не печатаем.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 from pathlib import Path
@@ -66,40 +63,15 @@ async def probe_slug(c: httpx.AsyncClient, xsrf: str, slug: str, tag: str) -> No
 
 
 async def main() -> int:
-    email = os.environ.get("HIRIFY_EMAIL", "")
-    password = os.environ.get("HIRIFY_PASSWORD", "")
     cookie_raw = os.environ.get("HIRIFY_COOKIE", "")
+    if not cookie_raw:
+        raise SystemExit(
+            "нет HIRIFY_COOKIE — пробник работает ТОЛЬКО кукой из секрета "
+            "(логины с IP ранниров — главный подозреваемый во флаге "
+            "automation_detected, больше НЕ логинимся)")
 
-    # 0. Кука из секрета — ровно как бот её использует (без логина)
-    if cookie_raw:
-        section("0. POST /contacts КУКОЙ ИЗ СЕКРЕТА (как бот)")
-        async with httpx.AsyncClient(
-            headers={
-                "User-Agent": UA,
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
-                "Origin": SITE,
-                "Referer": SITE + "/",
-                "Sec-Fetch-Site": "same-site",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Dest": "empty",
-            },
-            cookies=_parse_cookie(cookie_raw),
-            follow_redirects=True, timeout=40.0,
-        ) as c0:
-            xsrf0 = unquote(c0.cookies.get("XSRF-TOKEN", ""))
-            if not xsrf0:
-                r0 = await c0.get(f"{API}/sanctum/csrf-cookie")
-                xsrf0 = unquote(c0.cookies.get("XSRF-TOKEN", ""))
-                print(f"  XSRF довзят: HTTP {r0.status_code}")
-            await probe_slug(c0, xsrf0, TEST_SLUG, "секрет-кука")
-
-    if not email or not password:
-        if not cookie_raw:
-            raise SystemExit("нет ни HIRIFY_EMAIL/HIRIFY_PASSWORD, ни HIRIFY_COOKIE")
-        print("\nГОТОВО (без логина — только кука из секрета).")
-        return 0
-
+    # кука из секрета — ровно как бот: никаких /auth/login с IP раннера
+    section("1. POST /contacts КУКОЙ ИЗ СЕКРЕТА (как бот)")
     async with httpx.AsyncClient(
         headers={
             "User-Agent": UA,
@@ -111,64 +83,37 @@ async def main() -> int:
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Dest": "empty",
         },
+        cookies=_parse_cookie(cookie_raw),
         follow_redirects=True, timeout=40.0,
     ) as c:
-
-        section("1. ЛОГИН")
-        r = await c.get(f"{API}/sanctum/csrf-cookie")
         xsrf = unquote(c.cookies.get("XSRF-TOKEN", ""))
-        r = await c.post(f"{API}/auth/login",
-                         json={"email": email, "password": password},
-                         headers={"X-XSRF-TOKEN": xsrf} if xsrf else {})
-        print(f"  login -> HTTP {r.status_code}; cookie-ключи: {sorted(c.cookies.keys())}")
-        if r.status_code != 200:
-            print(f"  тело: {(r.text or '')[:300]!r}")
-            return 1
-        xsrf = unquote(c.cookies.get("XSRF-TOKEN", "")) or xsrf
+        if not xsrf:
+            r0 = await c.get(f"{API}/sanctum/csrf-cookie")
+            xsrf = unquote(c.cookies.get("XSRF-TOKEN", ""))
+            print(f"  XSRF довзят: HTTP {r0.status_code}")
 
-        section("2. СОСТОЯНИЕ АККАНТА (/api/user)")
-        r = await c.get(f"{API}/api/user")
-        print(f"  GET /api/user -> HTTP {r.status_code}")
-        if r.status_code == 200:
-            try:
-                u = r.json() or {}
-                safe = {k: u.get(k) for k in
-                        ("id", "name", "email_verified_at", "created_at",
-                         "subscription", "plan", "is_premium", "roles") if k in u}
-                print(f"  {json.dumps(safe, ensure_ascii=False)[:500]}")
-            except ValueError:
-                print("  тело не JSON:", (r.text or "")[:200])
-        else:
-            print(f"  тело: {(r.text or '')[:200]!r}")
-
-        section("3. КАТАЛОГ (страница 1, публично)")
-        r = await c.get(f"{API}/api/vacancies", params={"page": 1})
-        print(f"  GET /api/vacancies -> HTTP {r.status_code}")
-        items = (r.json() or {}).get("data") if r.status_code == 200 else None
+        section("2. КАТАЛОГ прямой выдачи (contact_types=telegram)")
+        r = await c.get(f"{API}/api/vacancies",
+                        params={"page": 1, "contact_types": "telegram"})
+        print(f"  GET -> HTTP {r.status_code}")
         slugs: list[tuple[str, str]] = []
-        if isinstance(items, list):
-            for it in items:
-                if not isinstance(it, dict) or not it.get("slug"):
-                    continue
-                src = str(it.get("source") or it.get("origin") or "?")
-                slugs.append((str(it["slug"]), src))
+        if r.status_code == 200:
+            for it in (r.json() or {}).get("data") or []:
+                if isinstance(it, dict) and it.get("slug"):
+                    src = str(it.get("source") or "?")
+                    slugs.append((str(it["slug"]), src))
             print(f"  вакансий на странице: {len(slugs)}")
             for s, src in slugs[:8]:
                 print(f"    {src:<10} {s[:60]}")
-        else:
-            print(f"  тело: {(r.text or '')[:200]!r}")
 
-        section("4. POST /contacts — тестовый слог ноября")
+        section("3. POST /contacts — тестовый слог ноября")
         await probe_slug(c, xsrf, TEST_SLUG, "ноябрь")
 
         if slugs:
-            section("5. POST /contacts — свежие слоги (telegram и другой)")
+            section("4. POST /contacts — свежий telegram-слог")
             tg = next((s for s, src in slugs if src == "telegram"), None)
-            other = next((s for s, src in slugs if src != "telegram"), None)
             if tg and tg != TEST_SLUG:
                 await probe_slug(c, xsrf, tg, "telegram")
-            if other and other != tg:
-                await probe_slug(c, xsrf, other, "не-tg")
 
     print("\nГОТОВО.")
     return 0
