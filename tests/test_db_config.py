@@ -11,9 +11,11 @@ from app.db import Database  # noqa: E402
 
 
 def test_feed_urls():
+    # чат-источник задаётся окружением явно (дефолт пуст — как TG_CHANNELS,
+    # источник с сетевым embed-проходом не включают молча)
+    os.environ["GROUP_SOURCES"] = "cyprusithr"
     cfg = Config(bot_token="x")
     feeds = cfg.feeds
-    # дефолт: разделы hirify + чат-источник GROUP_SOURCES (v-чат-эпоха)
     assert [f.key for f in feeds] == ["remote", "global", "crypto",
                                        "grp_cyprusithr"]
     assert feeds[3].source == "tg_group" and feeds[3].channel == "cyprusithr"

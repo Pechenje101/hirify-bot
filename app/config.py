@@ -258,15 +258,31 @@ class Config:
     # задаётся окружением (bot.yml на Actions: cpa_people, opento_igaming,
     # payments_lenkep, IT_iGaming).
     tg_channels: str = field(default_factory=lambda: os.getenv("TG_CHANNELS", "").strip())
-    # Чаты-источники (супергруппы, через запятую: имена/ссылки) — читает
-    # САМ БОТ-УЧАСТНИК через Bot API: t.me/s у чатов ПУСТОЕ (веб-превью не
-    # отдаёт сообщения супергрупп — проверено живьём). Вакансии из чатов
+    # Чаты-источники (супергруппы, через запятую: имена/ссылки). ДВА пути
+    # чтения, дедуп общий (job_id один): ОСНОВНОЙ — анонимные embed-виджеты
+    # t.me/<чат>/<id>?embed=1 (app/tg_groups, порт v2.6 T3 из проекта Б):
+    # работает БЕЗ бота в чате, монитор сам ходит окном над курсором; УСКОРИТЕЛЬ —
+    # бот-участник через Bot API (хендлер групп): мгновенные сообщения, если
+    # владелец добавил бота в чат (с выключенным privacy-режимом:
+    # @BotFather → /setprivacy → Disable, ДО добавления). Вакансии из чатов
     # идут тем же конвейером, что и посты каналов, но с жёсткими фильтрами
-    # владельца: ТОЛЬКО русский язык и ТОЛЬКО удалёнка. ВАЖНО: перед
-    # добавлением бота в чат выключите privacy-режим (@BotFather →
-    # /setprivacy → Disable), иначе обычные сообщения бот не увидит.
-    # Пусто = чатов нет.
-    group_sources: str = field(default_factory=lambda: os.getenv("GROUP_SOURCES", "cyprusithr").strip())
+    # владельца: ТОЛЬКО русский язык и ТОЛЬКО удалёнка. Как и TG_CHANNELS,
+    # источник задают явно (боевой список — bot.yml на Actions); пусто = чатов
+    # нет и embed-запросов к t.me монитор не делает.
+    group_sources: str = field(default_factory=lambda: os.getenv("GROUP_SOURCES", "").strip())
+    # Анонимное чтение чатов embed-виджетами t.me/<чат>/<id>?embed=1
+    # (app/tg_groups — порт из проекта Б, v2.6 T3): сколько id над курсором
+    # проверять за проход (новые сообщения всегда выше курсора; окно
+    # растёт ×2 на пустых проходах — тихий чат/волна удалений).
+    group_web_window: int = field(default_factory=lambda: _get_int("GROUP_WEB_WINDOW", 25))
+    # Потолок роста окна: упершись и не найдя нового — суточный
+    # ре-анкор поиском верха (прыжок чата через дыру id).
+    group_web_max_window: int = field(default_factory=lambda: _get_int("GROUP_WEB_MAX_WINDOW", 800))
+    # Догон свежего хвоста при первом проходе: сколько id вниз от верха
+    # прочитать (0 — только курсор, семантика холодного старта каналов).
+    group_web_backfill: int = field(default_factory=lambda: _get_int("GROUP_WEB_BACKFILL", 150))
+    # Минимальная пауза между embed-запросами к t.me, сек.
+    group_web_pause: float = field(default_factory=lambda: _get_float("GROUP_WEB_PAUSE", 0.6))
     # Общие параметры фида (добавляются к каждому разделу).
     # Полный список: см. README (only_direct_contact, contact_types, countries,
     # salary_from, grade, sort_by, page и т.д.)
@@ -511,6 +527,19 @@ class Config:
                 f"HIRIFY_LIST_PAGES={self.hirify_list_pages}: глубже 3 страниц каталога "
                 "без узкого фильтра — анти-скрейпинг политика hirify (ошибка конфигурации); "
                 "максимум 3")
+        # чаты-источники: анонимный embed-проход (app/tg_groups)
+        if not 5 <= self.group_web_window <= 500:
+            raise ValueError(
+                f"GROUP_WEB_WINDOW={self.group_web_window}: интервал 5–500")
+        if self.group_web_max_window < self.group_web_window:
+            raise ValueError(
+                f"GROUP_WEB_MAX_WINDOW={self.group_web_max_window}: не меньше "
+                f"GROUP_WEB_WINDOW ({self.group_web_window})")
+        if not 0 <= self.group_web_backfill <= 2000:
+            raise ValueError(
+                f"GROUP_WEB_BACKFILL={self.group_web_backfill}: интервал 0–2000")
+        if self.group_web_pause < 0:
+            self.group_web_pause = 0.0
         if self.hirify_daily_budget < 1:
             self.hirify_daily_budget = 1
         # политика контактов бесплатной эпохи (cookie + POST /contacts)

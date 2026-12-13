@@ -42,10 +42,22 @@ import httpx  # noqa: E402  (после try-импорта: curl_cffi может
 # --- разбор HTML-превью t.me/s/<channel> ---------------------------------------
 
 _CHANNEL_PAGE_URL = "https://t.me/s/{name}"
+# embed-виджет одного поста: работает и у КАНАЛОВ, и у СУПЕРГРУПП (чатов) —
+# единственный анонимный путь читать чаты (t.me/s у них пустой)
+_EMBED_URL = "https://t.me/{name}/{mid}?embed=1&mode=tme"
 # маркеры страницы-заглушки t.me/<name> («канал приватный/не существует») —
 # только для диагностики в логе, разбор не блокируем: валидная s-страница
 # тоже содержит кнопки шапки, и посты важнее догадок по маркерам
 _NOT_PUBLIC_MARKERS = ("tgme_page_action", "If you have Telegram")
+
+
+class ChannelTransientError(Exception):
+    """Временный отказ t.me (HTTP 429 / 5xx) — троттлинг Telegram.
+
+    Для embed-виджетов чатов (app/tg_groups): транзиент НЕ значит «поста
+    нет» — поиск верха и курсор от него не должны ломаться; вызывающий
+    пропускает источник в этом проходе без штрафа ("тихий час").
+    """
 
 
 def channel_job_id(channel: str, message_id: int) -> int:
@@ -293,3 +305,28 @@ class ChannelClient:
                 hint = " (пустой ответ)"
             log.warning("Канал %s: постов не прочитано%s", name, hint)
         return posts
+
+    async def fetch_embed(self, name: str, message_id: int) -> str:
+        """HTML embed-виджета одного сообщения (чаты-источники, app/tg_groups).
+
+        t.me/s не отдаёт историю супергрупп (чат ≠ канал), но виджет
+        поста https://t.me/<name>/<id>?embed=1 отдаёт: data-post,
+        дату и полный текст — анонимно, без бота в чате. Страница
+        «пост не найден» (сообщение удалено/служебное/не существует)
+        отвечает тем же 200, но без data-post — различает парсер
+        app/tg_groups.parse_embed_html.
+
+        HTTP 429/5xx — ChannelTransientError: троттлинг, а не «поста нет»."""
+        await self.open()
+        url = _EMBED_URL.format(name=name, mid=message_id)
+        if self._curl is not None:
+            r = await self._curl.get(url, headers={"Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"})
+            status, text = r.status_code, r.text
+        else:
+            assert self._httpx is not None
+            r = await self._httpx.get(url)
+            status, text = r.status_code, r.text
+        if status == 429 or 500 <= status < 600:
+            raise ChannelTransientError(
+                f"HTTP {status} от t.me/{name}/{message_id}")
+        return text

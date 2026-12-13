@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .db import Database
-from .channels import ChannelClient, channel_job_id
+from .channels import ChannelClient, ChannelTransientError, channel_job_id
 from .config import RESOLVE_ONLY_SOURCES
 from .group_source import is_remote_only, is_russian
+from .tg_groups import GroupWebReader
 from .moderation import moderation_active, queue_for_moderation
 from .hirify import (
     ContactsResult, HirifyAttemptsExhausted, HirifyAutomationError,
@@ -41,6 +42,9 @@ AUTOMATION_WARN_COOLDOWN_SEC = 6 * 3600
 NUDGE_COOLDOWN_SEC = 60              # /start не должен дёргать фид чаще раза в минуту
 MAX_FETCH_ATTEMPTS = 3               # столько раз пробуем загрузить страницу вакансии
 MAX_SEND_ATTEMPTS = 10               # потолок ретраев доставки (send_failed → failed)
+# Суточный ре-анкор чата-источника: окно над курсором доросло до потолка и
+# пусто — чат мог прыгнуть через дыру id (волна удалений), ищем верх заново.
+GROUP_REANCHOR_SEC = 86400
 # Сайт помечает «автоматизацию» → доступ к вакансиям закрыт на ~24 ч. Долбить
 # дальше бессмысленно и, похоже, вредно (каждая попытка может продлевать
 # ограничение), поэтому пауза эскалируется с каждым повторным срабатыванием.
@@ -164,6 +168,9 @@ class Monitor:
         self._bg_tasks: set[asyncio.Task] = set()  # сильные ссылки на fire-and-forget задачи
         # анонимный читатель ТГ-каналов (t.me/s/…) — лениво, если каналы заданы
         self._channels: ChannelClient | None = None
+        # окна над курсором чатов-источников (в памяти; переживать эстафету
+        # ранов не обязаны — курсор в БД, окно лишь ускорение догонa)
+        self._group_windows: dict[str, int] = {}
 
     @property
     def busy(self) -> bool:
@@ -976,10 +983,12 @@ class Monitor:
 
         # после флага «автоматизация» закрыты только auth-запросы (данные
         # вакансии и контакты от имени аккаунта) — АНОНИМНЫЙ путь (публичные
-        # страницы вакансий) продолжает доставлять; ТГ-каналы под флаг
+        # страницы вакансий) продолжает доставлять; ТГ-каналы и чаты под флаг
         # hirify не попадают — их обрабатываем всегда.
-        tg_rows = [row for row in fresh if getattr(row[3], "source", "hirify") == "tg"]
-        hy_rows = [row for row in fresh if getattr(row[3], "source", "hirify") != "tg"]
+        tg_rows = [row for row in fresh
+                   if getattr(row[3], "source", "hirify") in ("tg", "tg_group")]
+        hy_rows = [row for row in fresh
+                   if getattr(row[3], "source", "hirify") not in ("tg", "tg_group")]
         paused = time.time() < self._automation_until
         if paused and self.cfg.hirify_source_mode != "rest":
             log.info("Пауза после флага автоматизации (ещё %.0f мин) — вакансии hirify только через публичные страницы, auth не трогаем",
@@ -991,10 +1000,14 @@ class Monitor:
                  ", ".join(f.key for f in self.cfg.feeds))
 
         for job_id, slug, url, feed, item, detail in fresh:
-            # пост ТГ-канала: отдельный конвейер (детектор вакансии →
-            # parse_vacancy_text → карточки), hirify-API не трогаем вовсе
-            if getattr(feed, "source", "hirify") == "tg":
+            # пост ТГ-канала/сообщение чата: отдельный конвейер (детектор
+            # вакансии → parse_vacancy_text → карточки), hirify-API не трогаем вовсе
+            src = getattr(feed, "source", "hirify")
+            if src == "tg":
                 await self._process_channel_post(job_id, slug, url, feed, item, stats, subscribers)
+                continue
+            if src == "tg_group":
+                await self._process_group_web_post(job_id, slug, url, feed, item, stats, subscribers)
                 continue
             if await self._process_hirify_job(
                 job_id, slug, url, feed, item, detail, subscribers, paused, len(fresh), stats,
@@ -1051,8 +1064,22 @@ class Monitor:
         rest_mode = self.cfg.hirify_source_mode == "rest"
         for feed in self.cfg.feeds:
             if getattr(feed, "source", "hirify") == "tg_group":
-                # чаты-источники читает бот-участник (Bot API, хендлер
-                # групп в handlers.py) — в t.me/s за ними не ходим
+                # чаты-источники: бот-участник (Bot API, хендлер групп в
+                # handlers.py) читает мгновенно, а анонимный embed-проход
+                # (app/tg_groups) добирает сообщения без бота в чате;
+                # дедуп общий — job_id один (channel_job_id)
+                for it in await self._collect_group_web_posts(feed):
+                    mid = int(it.get("id") or 0)
+                    if not mid:
+                        continue
+                    name = feed.channel or feed.key
+                    links.append((
+                        channel_job_id(name, mid),
+                        f"{feed.key}-{mid}",
+                        f"https://t.me/{name}/{mid}",
+                        feed, it, None,
+                    ))
+                await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между чатами и каналами
                 continue
             if getattr(feed, "source", "hirify") == "tg":
                 posts = await self._fetch_channel_posts(feed)
@@ -1439,6 +1466,33 @@ class Monitor:
         return [{"kind": c.kind, "value": c.value, "display": c.display} for c in v.contacts]
 
 
+    async def _process_group_web_post(
+        self, job_id: int, slug: str, url: str, feed, item: dict, stats: dict,
+        subscribers: list[dict],
+    ) -> None:
+        """Сообщение чата-источника из АНОНИМНОГО embed-прохода → карточка.
+
+        Тот же конвейер и те же жёсткие фильтры владельца, что у бот-пути
+        (process_group_message: ТОЛЬКО русский и ТОЛЬКО удалёнка), дальше —
+        общий конвейер постов каналов (_process_channel_post). Дедуп с
+        бот-путём автоматический: job_id один — channel_job_id(чат, id).
+        """
+        text = str(item.get("text") or "")
+        self.db.add_job(job_id, slug, url)
+        if not looks_like_vacancy(text):
+            self.db.mark_job(job_id, "skipped_not_vacancy")
+            stats["filtered"] += 1
+            return
+        if not is_russian(text):
+            self.db.mark_job(job_id, "skipped_lang")
+            stats["filtered"] += 1
+            return
+        if not is_remote_only(text):
+            self.db.mark_job(job_id, "skipped_not_remote")
+            stats["filtered"] += 1
+            return
+        await self._process_channel_post(job_id, slug, url, feed, item, stats, subscribers)
+
     async def _process_channel_post(
         self, job_id: int, slug: str, url: str, feed, item: dict, stats: dict, subscribers: list[dict],
     ) -> None:
@@ -1627,6 +1681,103 @@ class Monitor:
             return await self._channels.fetch_posts(feed.channel or feed.key)
         except Exception as e:  # noqa: BLE001
             log.error("Не удалось загрузить канал «%s»: %s", feed.key, e)
+            return []
+
+    # ---------------------------------------------------------------- чаты (веб)
+
+    def _group_web_reader(self, name: str) -> GroupWebReader:
+        """Анонимный читатель чата embed-виджетами (транспорт — общие каналы)."""
+        return GroupWebReader(
+            self._channel_client(), name,
+            pause=self.cfg.group_web_pause,
+            window=self.cfg.group_web_window,
+        )
+
+    async def _collect_group_web_posts(self, feed) -> list[dict]:
+        """Новые сообщения чата-источника анонимно (без бота в чате).
+
+        Курсор — settings-ключ grp_cursor:<чат> (переживает эстафету ранов):
+
+        - первый проход: поиск верха (архипелаг-алгоритм app/tg_groups)
+          + догон свежего хвоста GROUP_WEB_BACKFILL id вниз от верха
+          (0 — только курсор, семантика холодного старта каналов);
+        - дальше: окно над курсором (новые сообщения всегда выше), окно
+          растёт ×2 на пустых проходах и сбрасывается при находке;
+          у потолка GROUP_WEB_MAX_WINDOW — суточный ре-анкор поиском
+          верха (чат мог прыгнуть через дыру id).
+
+        Транзиент t.me (429/5xx) — «тихий час»: чат пропускается в этом
+        проходе, курсор и окно не трогаем. Прочий сбой чата не роняет
+        проход — другие источники работают.
+        """
+        name = (feed.channel or feed.key).strip()
+        reader = self._group_web_reader(name)
+        cur_key = f"grp_cursor:{name}"
+        cursor = int((self.db.get_setting(cur_key) or "0").strip() or 0)
+        try:
+            if not cursor:
+                # первый проход: якорь у верха + догон свежего хвоста
+                top = await reader.find_top()
+                if not top:
+                    log.warning(
+                        "Чат %s: верх не найден (пуст/недоступен) — "
+                        "попробую в следующий проход", name)
+                    return []
+                self.db.set_setting(cur_key, str(top))
+                self._group_windows[name] = self.cfg.group_web_window
+                log.info("Чат %s: первый проход — курсор %d", name, top)
+                backfill = self.cfg.group_web_backfill
+                if backfill <= 0:
+                    return []
+                posts = []
+                for mid in range(max(1, top - backfill + 1), top + 1):
+                    m = await reader.fetch_message(mid)
+                    if m:
+                        posts.append(m)
+                return posts
+
+            window = self._group_windows.get(name, self.cfg.group_web_window)
+            posts, top = await reader.scan_above(cursor, window)
+            if posts:
+                self.db.set_setting(cur_key, str(top))
+                self._group_windows[name] = self.cfg.group_web_window
+                return posts
+            # пусто: тихий чат/волна удалений — окно растёт до потолка
+            if window < self.cfg.group_web_max_window:
+                self._group_windows[name] = min(
+                    window * 2, self.cfg.group_web_max_window)
+                return []
+            # окно у потолка и пусто — ре-анкор не чаще раза/сутки
+            ran_key = f"grp_reanchor_at:{name}"
+            raw = (self.db.get_setting(ran_key) or "").strip()
+            last = None
+            if raw:
+                try:
+                    last = datetime.fromisoformat(raw)
+                except ValueError:
+                    last = None
+            now = datetime.now(timezone.utc)
+            if last is not None and last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)  # старая/битая запись без TZ
+            if last is None or (now - last).total_seconds() > GROUP_REANCHOR_SEC:
+                self.db.set_setting(ran_key, now.isoformat())
+                new_top = await reader.find_top()
+                if new_top > top:
+                    log.warning(
+                        "Чат %s: ре-анкор %d → %d (прыжок через дыру id, "
+                        "хвост догоняем)", name, top, new_top)
+                    self.db.set_setting(cur_key, str(new_top))
+                    self._group_windows[name] = self.cfg.group_web_window
+                else:
+                    self._group_windows[name] = self.cfg.group_web_window
+            return []
+        except ChannelTransientError as e:
+            # троттлинг t.me — не нездоровье чата: тихий час, курсор/окно целы
+            log.warning("Чат %s: t.me душит embed-виджеты (%s) — тихий час",
+                        name, e)
+            return []
+        except Exception as e:  # noqa: BLE001 — чат не роняет остальные источники
+            log.error("Не удалось прочитать чат «%s»: %s", feed.key, e)
             return []
 
     # ---------------------------------------------------------------- helpers
