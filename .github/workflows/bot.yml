@@ -137,6 +137,11 @@ jobs:
           # единственный из крипто-сетки: 4 остальных канала сетки
           # кросс-постят друг друга, 15-16 общих заголовков из 20).
           TG_CHANNELS: 'cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto'
+          # Чаты-источники (супергруппы): t.me/s чаты не отдаёт, сообщения
+          # читает сам бот-участник (privacy у бота выключен). Фильтры для
+          # чатов жёстче каналов: ТОЛЬКО русский язык и ТОЛЬКО удалёнка.
+          # CY iT HR — кипрский iT/HR-чат (44k участников).
+          GROUP_SOURCES: 'cyprusithr'
           # САЙТ ВОЗВРАЩЁН (решение владельца 15.11): фид читается анонимно
           # (аккаунт не светится), карточки идут из анонимных данных, контакты
           # — только по кнопке живого интереса. Диагноз прошлого флага — не
