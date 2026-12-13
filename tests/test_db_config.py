@@ -13,7 +13,10 @@ from app.db import Database  # noqa: E402
 def test_feed_urls():
     cfg = Config(bot_token="x")
     feeds = cfg.feeds
-    assert [f.key for f in feeds] == ["remote", "global", "crypto"]
+    # дефолт: разделы hirify + чат-источник GROUP_SOURCES (v-чат-эпоха)
+    assert [f.key for f in feeds] == ["remote", "global", "crypto",
+                                       "grp_cyprusithr"]
+    assert feeds[3].source == "tg_group" and feeds[3].channel == "cyprusithr"
     remote = feeds[0]
     assert remote.base_url == "https://hirify.me/remote-it-jobs"
     assert remote.label == "🏠 Удалёнка"
@@ -61,6 +64,7 @@ def test_hirify_feeds_off(monkeypatch):
     """HIRIFY_FEEDS=none — сайт заморожен: в источниках только ТГ-каналы."""
     monkeypatch.setenv("HIRIFY_FEEDS", "none")
     monkeypatch.setenv("TG_CHANNELS", "cpa_people")
+    monkeypatch.setenv("GROUP_SOURCES", "")  # чаты тут ни при чём — выкл
     cfg = Config(bot_token="x")
     assert [f.source for f in cfg.feeds] == ["tg"]
     # и вовсе без источников — бот жив, просто опрашивать нечего
@@ -180,6 +184,7 @@ def test_config_env(monkeypatch=None):
     os.environ["REMOTE_STRICT"] = "0"
     os.environ["INDUSTRY_STRICT_TG"] = "1"
     os.environ["TG_CHANNELS"] = "cpa_people,https://t.me/s/payments_lenkep"
+    os.environ["GROUP_SOURCES"] = "cyprusithr"  # чат-источник (бот-участник)
     from app.config import Config as C
     cfg = C()
     assert cfg.feed_params == "countries=ru&only_direct_contact=1"
@@ -189,13 +194,15 @@ def test_config_env(monkeypatch=None):
     assert cfg.use_widget is False
     # источники = разделы hirify + каналы (в заданном порядке)
     assert [f.key for f in cfg.feeds] == ["crypto", "global",
-                                          "tg_cpa_people", "tg_payments_lenkep"]
+                                          "tg_cpa_people", "tg_payments_lenkep",
+                                          "grp_cyprusithr"]
     assert cfg.feeds[2].source == "tg" and cfg.feeds[2].channel == "cpa_people"
+    assert cfg.feeds[4].source == "tg_group"
     assert cfg.remote_strict is False and cfg.crypto_strict is True
     assert cfg.industry_strict_tg is True
     for k in ("HIRIFY_FEED_PARAMS", "POLL_MINUTES", "FAST_POLL_SEC", "USE_RICH",
               "USE_WIDGET", "HIRIFY_FEEDS", "REMOTE_STRICT", "INDUSTRY_STRICT_TG",
-              "TG_CHANNELS"):
+              "TG_CHANNELS", "GROUP_SOURCES"):
         os.environ.pop(k, None)
 
 

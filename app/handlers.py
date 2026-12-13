@@ -1205,6 +1205,39 @@ async def on_document(message: Message, services: Services):
     await _offer_manual_publish(message, v, services)
 
 
+@router.message(F.chat.type.in_({"group", "supergroup"}), F.text | F.caption)
+async def group_source_post(message: Message, services: Services):
+    """Чаты-источники (GROUP_SOURCES): бот-участник читает сообщения чата
+    и передаёт их монитору (жёсткие фильтры: только русский + только
+    удалёнка). t.me/s чаты не отдаёт — по-другому чат не прочитать.
+
+    Бот НИКОГДА не отвечает в чате — только читает. Сообщения чатов,
+    которых нет в GROUP_SOURCES, игнорируем так же молча (не спамим в
+    чужих чатах).
+    """
+    username = (getattr(message.chat, "username", "") or "").strip().lower()
+    if not username or username not in {
+        f.channel.lower() for f in services.cfg.feeds if f.source == "tg_group"
+    }:
+        return
+    text = message.text or message.caption or ""
+    if not (message.message_id or 0) or not text.strip():
+        return
+    try:
+        status = await services.monitor.process_group_message(
+            username, message.message_id, text)
+        if status == "sent":
+            log.info("Чат-источник @%s: сообщение %d — вакансия доставлена",
+                     username, message.message_id)
+        elif status in ("dup", "off", "not_vacancy", "lang", "not_remote",
+                        "skipped"):
+            log.debug("Чат-источник @%s: сообщение %d — %s",
+                      username, message.message_id, status)
+    except Exception:  # noqa: BLE001 — чтение чата не должно ронять поллинг
+        log.exception("Чат-источник @%s: сообщение %d не обработано",
+                      username, message.message_id)
+
+
 @router.message()
 async def fallback(message: Message, services: Services):
     """Все прочие сообщения: в личке — авто-карточка, если текст похож на

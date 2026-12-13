@@ -12,6 +12,7 @@ from typing import Optional
 from .db import Database
 from .channels import ChannelClient, channel_job_id
 from .config import RESOLVE_ONLY_SOURCES
+from .group_source import is_remote_only, is_russian
 from .moderation import moderation_active, queue_for_moderation
 from .hirify import (
     ContactsResult, HirifyAttemptsExhausted, HirifyAutomationError,
@@ -1049,6 +1050,10 @@ class Monitor:
         links: list[tuple[int, str, str, object, dict, object]] = []
         rest_mode = self.cfg.hirify_source_mode == "rest"
         for feed in self.cfg.feeds:
+            if getattr(feed, "source", "hirify") == "tg_group":
+                # чаты-источники читает бот-участник (Bot API, хендлер
+                # групп в handlers.py) — в t.me/s за ними не ходим
+                continue
             if getattr(feed, "source", "hirify") == "tg":
                 posts = await self._fetch_channel_posts(feed)
                 for it in posts:
@@ -1488,6 +1493,66 @@ class Monitor:
                       job_id, v.feed_key)
             return
         await self._deliver_vacancy(job_id, v, recipients, stats)
+
+    # ---------------------------------------------------------------- чаты
+
+    def _group_feed(self, chat_name: str):
+        """Feed чата-источника по имени (source="tg_group") или None."""
+        low = (chat_name or "").strip().lower()
+        for feed in self.cfg.feeds:
+            if feed.source == "tg_group" and (feed.channel or "").lower() == low:
+                return feed
+        return None
+
+    async def process_group_message(self, chat_name: str, message_id: int,
+                                    text: str) -> str:
+        """Сообщение чата-источника (бот-участник) → вакансия подписчикам.
+
+        Жёсткие фильтры владельца для чатов: ТОЛЬКО русский язык и ТОЛЬКО
+        удалёнка; дальше общий конвейер постов каналов (детектор вакансии →
+        parse_vacancy_text → прямой контакт → дедуп → доставка). Возвращает
+        причину для лога: off | dup | not_vacancy | lang | not_remote |
+        sent | skipped | send_failed | error. hirify-API не трогаем.
+        """
+        feed = self._group_feed(chat_name)
+        if feed is None:
+            return "off"
+        job_id = channel_job_id(chat_name, message_id)
+        url = f"https://t.me/{chat_name}/{message_id}"
+        # уже обрабатывали это сообщение (перезапуск бота не дублирует)
+        if job_id in self.db.known_job_ids([job_id]):
+            return "dup"
+        self.db.add_job(job_id, f"grp_{chat_name}-{message_id}", url)
+        try:
+            if not looks_like_vacancy(text):
+                self.db.mark_job(job_id, "skipped_not_vacancy")
+                return "not_vacancy"
+            if not is_russian(text):
+                self.db.mark_job(job_id, "skipped_lang")
+                return "lang"
+            if not is_remote_only(text):
+                self.db.mark_job(job_id, "skipped_not_remote")
+                return "not_remote"
+            subscribers = self.db.subscriber_settings()
+            stats = self._new_stats()
+            item = {"id": message_id, "text": text,
+                    "created_at": datetime.now(timezone.utc).isoformat()}
+            await self._process_channel_post(
+                job_id, f"grp_{chat_name}-{message_id}", url, feed, item,
+                stats, subscribers)
+            if stats.get("sent"):
+                return "sent"
+            if stats.get("send_failed"):
+                return "send_failed"
+            if stats.get("duplicates"):
+                return "dup"
+            if stats.get("skipped"):
+                return "skipped"
+            return "sent"  # no_audience тоже «sent» по семантике каналов
+        except Exception:  # noqa: BLE001 — сообщение чата не должно ронять бот
+            log.exception("Чат @%s: сообщение %d не обработано",
+                          chat_name, message_id)
+            return "error"
 
     async def _deliver_vacancy(self, job_id: int, v, recipients: list[dict], stats: dict) -> None:
         """Доставка карточки по адресатам + финализация статуса

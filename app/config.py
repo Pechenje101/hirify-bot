@@ -206,6 +206,38 @@ def parse_tg_channels(raw: str) -> list[Feed]:
     return feeds
 
 
+def parse_group_sources(raw: str) -> list[Feed]:
+    """'@CyprusIThr, t.me/cyprusithr' → чаты-источники (source="tg_group").
+
+    Читает бот-участник через Bot API (t.me/s чаты не отдаёт); ключ —
+    grp_<имя в нижнем регистре>, подпись — «💬 Имя». Пусто → []."""
+    feeds: list[Feed] = []
+    seen: set[str] = set()
+    for part in (raw or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "t.me/" in token:  # https://t.me/s/name | https://t.me/name
+            token = token.split("t.me/", 1)[1]
+            if token.startswith("s/"):
+                token = token[2:]
+        token = token.strip().strip("@").strip("/")
+        if not token or " " in token:
+            continue
+        key = f"grp_{token.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        feeds.append(Feed(
+            key=key,
+            label=f"💬 {_pretty_channel_label(token)}",
+            base_url=f"https://t.me/{token}",
+            source="tg_group",
+            channel=token,
+        ))
+    return feeds
+
+
 @dataclass
 class Config:
     """Все настройки бота."""
@@ -226,6 +258,15 @@ class Config:
     # задаётся окружением (bot.yml на Actions: cpa_people, opento_igaming,
     # payments_lenkep, IT_iGaming).
     tg_channels: str = field(default_factory=lambda: os.getenv("TG_CHANNELS", "").strip())
+    # Чаты-источники (супергруппы, через запятую: имена/ссылки) — читает
+    # САМ БОТ-УЧАСТНИК через Bot API: t.me/s у чатов ПУСТОЕ (веб-превью не
+    # отдаёт сообщения супергрупп — проверено живьём). Вакансии из чатов
+    # идут тем же конвейером, что и посты каналов, но с жёсткими фильтрами
+    # владельца: ТОЛЬКО русский язык и ТОЛЬКО удалёнка. ВАЖНО: перед
+    # добавлением бота в чат выключите privacy-режим (@BotFather →
+    # /setprivacy → Disable), иначе обычные сообщения бот не увидит.
+    # Пусто = чатов нет.
+    group_sources: str = field(default_factory=lambda: os.getenv("GROUP_SOURCES", "cyprusithr").strip())
     # Общие параметры фида (добавляются к каждому разделу).
     # Полный список: см. README (only_direct_contact, contact_types, countries,
     # salary_from, grade, sort_by, page и т.д.)
@@ -526,8 +567,9 @@ class Config:
 
     @property
     def feeds(self) -> list[Feed]:
-        """Активные источники мониторинга: разделы hirify + ТГ-каналы."""
-        return parse_feeds(self.hirify_feeds) + parse_tg_channels(self.tg_channels)
+        """Активные источники мониторинга: разделы hirify + ТГ-каналы + чаты."""
+        return (parse_feeds(self.hirify_feeds) + parse_tg_channels(self.tg_channels)
+                + parse_group_sources(self.group_sources))
 
     def feed_url_for_page(self, feed: Feed, page: int) -> str:
         """URL лендинга раздела с общими параметрами и номером страницы."""
