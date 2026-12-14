@@ -1,0 +1,31 @@
+name: diag-predlogka
+
+# Диагностика ПРЕДЛОЖКИ: почему вакансии не доходят до модерации и канала.
+# Read-only: ничего не меняет и не публикует, токен не печатает (маскируется).
+# Бот НЕ перезапускает (файл не входит в paths-фильтр bot.yml).
+on:
+  workflow_dispatch:
+
+jobs:
+  predlogka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+
+      - name: Цепочка предложки (конфиг → БД → Bot API → чат-источник)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GROUP_SOURCES: 'cyprusithr'
+          POST_CHANNEL_ID: ''
+          LOG_LEVEL: INFO
+        run: python scripts/diag_predlogka.py
