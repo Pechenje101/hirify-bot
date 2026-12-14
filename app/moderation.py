@@ -139,7 +139,7 @@ def manage_keyboard(job_id: int) -> InlineKeyboardMarkup:
 async def queue_for_moderation(
     job_id: int, v, cfg, db, sender, admin_recipient: bool,
     proposer: str = "",
-) -> None:
+) -> bool:
     """Поставить вакансию в очередь модерации и послать панель админу.
 
     Вызывается из _deliver_vacancy ПОСЛЕ успешной доставки карточки: панель
@@ -148,12 +148,16 @@ async def queue_for_moderation(
     admin_recipient=False — карточка до владельца не дошла (его фильтры
     разделов): модерации не будет, вакансия живёт обычной рассылкой.
     proposer — кто предложил вакансию (предложка): строка в панели.
+
+    Возвращает True, если панель ДОСТАВЛЕНА админу; False — панель не ушла
+    (шлём /pending, когда доставка восстановится). Предложке это важно:
+    без панели автору нельзя обещать «передана владельцу».
     """
     if not admin_recipient or not cfg.admin_chat_id:
-        return
+        return False
     job = db.get_job(job_id)
     if not job or (job.get("mod_status") or ""):
-        return
+        return False
     db.save_moderation(job_id, vacancy_to_payload(v))
     try:
         await sender.send_text(
@@ -164,6 +168,8 @@ async def queue_for_moderation(
         )
     except Exception as e:  # noqa: BLE001 — панель не критична: /pending достанет
         log.warning("Панель модерации job %s не ушла: %s", job_id, e)
+        return False
+    return True
 
 
 PROPOSE_MAX_PER_DAY = 3
@@ -220,7 +226,9 @@ async def offer_manual_moderation(
     'pending' — уже в очереди (панель не дублируем, /pending покажет);
     'posted'  — уже опубликована/закрыта/удалена;
     'queued'  — панель поставлена (в т.ч. повторно после «Отклонить»);
-    'proposed'— предложение не-владельца поставлено в очередь владельцу.
+    'proposed'— предложение не-владельца поставлено в очередь владельцу;
+    'owner_fail' — панель владельцу доставить не удалось (нет в личке,
+                   блокирует бота) — очередь сохранилась, /pending достанет.
     """
     cfg, db = services.cfg, services.db
     if not moderation_active(cfg, db):
@@ -252,17 +260,20 @@ async def offer_manual_moderation(
         db.set_mod(v.job_id, "")
     if not is_owner:
         # ПРЕДЛОЖКА: карточку видит владелец (автор уже получил свою),
-        # панель — с автором предложения; дедуп выше общий.
+        # панель — с автором предложения; дедуп выше общий. Если панель
+        # доставить не удалось (владелец не в личке бота / конфиг битый),
+        # честно сообщаем автору: вакансия ушла «в никуда», а не «на
+        # модерацию» — иначе автор ждёт, а владелец не получает ничего.
         try:
             await services.sender.send_vacancy(
                 cfg.admin_chat_id, v, display="classic",
             )
         except Exception as e:  # noqa: BLE001 — карточка не критична, панель важнее
             log.warning("Карточка предложки job %s не ушла: %s", v.job_id, e)
-        await queue_for_moderation(
+        panel_sent = await queue_for_moderation(
             v.job_id, v, cfg, db, services.sender, True, proposer=proposer,
         )
-        return "proposed"
+        return "proposed" if panel_sent else "owner_fail"
     await queue_for_moderation(v.job_id, v, cfg, db, services.sender, True)
     return "queued"
 

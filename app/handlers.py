@@ -259,6 +259,10 @@ async def _offer_manual_publish(message: Message, v, services: Services) -> None
                 texts.MODERATION_OFF_HINT, parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+        else:
+            # предложка при выключенной модерации: раньше предложение падало
+            # молча — автор не понимал, дошло ли; теперь честный ответ
+            await message.answer(texts.PROPOSED_OFF)
         return
     if is_owner:
         return
@@ -268,6 +272,7 @@ async def _offer_manual_publish(message: Message, v, services: Services) -> None
         "pending": texts.PROPOSED_PENDING,
         "posted": texts.PROPOSED_POSTED,
         "limit": texts.PROPOSED_LIMIT.format(max=PROPOSE_MAX_PER_DAY),
+        "owner_fail": texts.PROPOSED_OWNER_FAIL,
     }.get(outcome)
     if reply:
         await message.answer(reply, parse_mode="HTML")
