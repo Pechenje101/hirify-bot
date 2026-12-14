@@ -499,17 +499,63 @@ def test_manual_offer_queues_panel():
     sv.db.close()
 
 
-def test_manual_offer_foreign_and_off():
-    """Чужой пользователь очередь не получает; без канала — 'off'."""
+def test_manual_offer_proposed_from_stranger():
+    """Предложка (12.12): чужая вакансия уходит владельцу в очередь с панелью,
+    автор виден в панели; job записан с payload (переживёт рестарт)."""
     sv = make_services()
     v = sample_vacancy()
-    assert asyncio.run(offer_manual_moderation(999, v, sv)) == "foreign"
-    assert sv.db.get_job(v.job_id) is None    # ничего не писали
-    assert not sv.sender.texts
+    assert asyncio.run(
+        offer_manual_moderation(999, v, sv, proposer="@stranger")) == "proposed"
+    job = sv.db.get_job(v.job_id)
+    assert job["status"] == "sent"
+    assert job["mod_status"] == "queue"
+    assert job["payload"]
+    # владельцу ушла и карточка вакансии, и панель с автором
+    assert (sv.sender.sent[0][0] == ADMIN and sv.sender.sent[0][1] == v.title)
+    assert sv.sender.texts and sv.sender.texts[-1][0] == ADMIN
+    assert "@stranger" in sv.sender.texts[-1][1]      # «Предложил: …»
+    kb = sv.sender.texts[-1][2]
+    labels = {b.text for row in kb.inline_keyboard for b in row}
+    assert labels == {"✅ Опубликовать", "❌ Отклонить"}
     sv.db.close()
 
+
+def test_manual_offer_stranger_duplicate_and_limit():
+    """Повтор того же текста — «уже на модерации»; 4-я вакансия за сутки — лимит."""
+    sv = make_services()
+    v = sample_vacancy()
+    assert asyncio.run(
+        offer_manual_moderation(999, v, sv, proposer="@stranger")) == "proposed"
+    assert asyncio.run(
+        offer_manual_moderation(999, v, sv, proposer="@stranger")) == "pending"
+    # ещё 2 разные вакансии (лимит 3/сутки), 4-я — отказ
+    for i in (2, 3):
+        vi = parse_vacancy_text(
+            SAMPLE.replace("Senior Solidity", f"Solidity v{i}"),
+            feed_key="tg_test", feed_label="📡 Test")
+        assert asyncio.run(
+            offer_manual_moderation(999, vi, sv, proposer="@stranger")) == "proposed"
+    v4 = parse_vacancy_text(
+        SAMPLE.replace("Senior Solidity", "Solidity v4"),
+        feed_key="tg_test", feed_label="📡 Test")
+    assert asyncio.run(
+        offer_manual_moderation(999, v4, sv, proposer="@stranger")) == "limit"
+    # лимит у другого автора свой (счётчик по авторам)
+    v5 = parse_vacancy_text(
+        SAMPLE.replace("Senior Solidity", "Solidity v5"),
+        feed_key="tg_test", feed_label="📡 Test")
+    assert asyncio.run(
+        offer_manual_moderation(777, v5, sv, proposer="@other")) == "proposed"
+    sv.db.close()
+
+
+def test_manual_offer_off():
+    """Канал не задан — модерация выключена для всех, очередь не пишется."""
     sv_off = make_services(post_channel_id=0)
     assert asyncio.run(offer_manual_moderation(ADMIN, sample_vacancy(), sv_off)) == "off"
+    assert asyncio.run(
+        offer_manual_moderation(999, sample_vacancy(), sv_off)) == "off"
+    assert not sv_off.sender.texts
     sv_off.db.close()
 
 

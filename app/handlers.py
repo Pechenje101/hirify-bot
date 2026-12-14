@@ -25,7 +25,7 @@ from .hirify_rest import HirifyApiError, HirifyAuthError, HirifyQuotaError
 from .moderation import (
     auto_bind_channel, close_job, delete_post, manage_keyboard,
     moderation_target, offer_manual_moderation, panel_keyboard,
-    panel_text, publish_job,
+    panel_text, publish_job, PROPOSE_MAX_PER_DAY,
 )
 from .monitor import POLL_JITTER
 from .parsing import _api_contacts
@@ -227,22 +227,49 @@ async def _send_all_formats(chat_id: int, v, services: Services) -> None:
                 chat_id, texts.AUTOCARD_FELLBACK.format(asked=label, got=got))
 
 
-async def _offer_manual_publish(message: Message, v, services: Services) -> None:
-    """Панель «✅ Опубликовать / ❌ Отклонить» под ручной карточкой владельца.
+def _proposer_label(message: Message) -> str:
+    """Кто предложил вакансию — для строки «Предложил: …» в панели владельца."""
+    u = message.from_user
+    if not u:
+        return ""
+    if u.username:
+        return f"@{u.username}"
+    name = " ".join(x for x in (u.first_name, u.last_name) if x).strip()
+    return name or str(u.id)
 
-    Ядро — offer_manual_moderation: очередь и решение живут в БД, кнопка
-    «Опубликовать» постит карточку в канал тем же конвейером, что вакансии
-    из фида. Не владелец — тихо без панели; канал не задан — подсказка
-    как включить (тоже только владельцу).
+
+async def _offer_manual_publish(message: Message, v, services: Services) -> None:
+    """Очередь модерации для ручной вакансии + ответы автору.
+
+    Владелец: панель «✅ Опубликовать / ❌ Отклонить» под его же карточкой
+    (offer_manual_moderation). НЕ-владелец (предложка): карточка уходит
+    владельцу на модерацию, автору — вежливый ответ (принято / уже на
+    модерации / лимит исчерпан). Канал не задан — подсказка (только владельцу).
     """
     uid = message.from_user.id if message.from_user else 0
-    outcome = await offer_manual_moderation(uid, v, services)
-    if (outcome == "off" and services.cfg.admin_chat_id
-            and uid == services.cfg.admin_chat_id):
-        await message.answer(
-            texts.MODERATION_OFF_HINT, parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
+    is_owner = bool(services.cfg.admin_chat_id) and uid == services.cfg.admin_chat_id
+    outcome = await offer_manual_moderation(
+        uid, v, services,
+        proposer="" if is_owner else _proposer_label(message),
+    )
+    if outcome == "off":
+        if services.cfg.admin_chat_id and uid == services.cfg.admin_chat_id:
+            await message.answer(
+                texts.MODERATION_OFF_HINT, parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+        return
+    if is_owner:
+        return
+    # предложка: не-владельцу отвечаем исходом предложения
+    reply = {
+        "proposed": texts.PROPOSED_OK,
+        "pending": texts.PROPOSED_PENDING,
+        "posted": texts.PROPOSED_POSTED,
+        "limit": texts.PROPOSED_LIMIT.format(max=PROPOSE_MAX_PER_DAY),
+    }.get(outcome)
+    if reply:
+        await message.answer(reply, parse_mode="HTML")
 
 
 @router.message(Command("card"))

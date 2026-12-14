@@ -21,6 +21,14 @@
    файлом .txt/.md) с 15.11 идут тем же конвейером: offer_manual_
    moderation ставит карточку в очередь — «✅ Опубликовать» постит её
    в канал, как вакансии из фида.
+6) ПРЕДЛОЖКА (12.12): вакансию боту может прислать в личку ЛЮБОЙ
+   человек (текст, /card, .txt/.md). Раньше чужие предложения тихо
+   выбрасывались (outcome «foreign») — вакансии не доходили до
+   модерации вовсе. Теперь карточка чужой вакансии уходит владельцу
+   (строкой ниже — кто предложил), встаёт в ту же очередь, а автор
+   получает вежливый ответ. Антиспам: не больше PROPOSE_MAX_PER_DAY
+   предложений в сутки от одного автора (счётчик в БД — переживает
+   перезапуски ранов).
 
 Канал публикации задаётся /setchannel <@имя | -100…> (админ; хранится в БД)
 или POST_CHANNEL_ID в окружении. Если бот уже добавлен в канал админом,
@@ -31,7 +39,9 @@
 from __future__ import annotations
 
 import html as html_mod
+import json
 import logging
+import time
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -96,10 +106,15 @@ async def auto_bind_channel(chat_id: int, title: str, cfg, db, sender) -> bool:
 
 # ---------------------------------------------------------------- панель
 
-def panel_text(title: str, company: str = "", salary: str = "") -> str:
+def panel_text(title: str, company: str = "", salary: str = "",
+               proposer: str = "") -> str:
     meta = " · ".join(x for x in (company.strip(), salary.strip()) if x)
     head = f"🎛 <b>Модерация</b>\n<b>{E(title or 'вакансия')}</b>"
-    return f"{head}\n<i>{E(meta)}</i>" if meta else head
+    if meta:
+        head += f"\n<i>{E(meta)}</i>"
+    if proposer.strip():
+        head += f"\n🙋 Предложил: {E(proposer.strip())}"
+    return head
 
 
 def panel_keyboard(job_id: int) -> InlineKeyboardMarkup:
@@ -123,6 +138,7 @@ def manage_keyboard(job_id: int) -> InlineKeyboardMarkup:
 
 async def queue_for_moderation(
     job_id: int, v, cfg, db, sender, admin_recipient: bool,
+    proposer: str = "",
 ) -> None:
     """Поставить вакансию в очередь модерации и послать панель админу.
 
@@ -131,6 +147,7 @@ async def queue_for_moderation(
     дублируем — вакансия уже в очереди или уже решена (mod_status != '').
     admin_recipient=False — карточка до владельца не дошла (его фильтры
     разделов): модерации не будет, вакансия живёт обычной рассылкой.
+    proposer — кто предложил вакансию (предложка): строка в панели.
     """
     if not admin_recipient or not cfg.admin_chat_id:
         return
@@ -140,40 +157,84 @@ async def queue_for_moderation(
     db.save_moderation(job_id, vacancy_to_payload(v))
     try:
         await sender.send_text(
-            cfg.admin_chat_id, panel_text(clean_title(v.title), v.company, v.salary),
+            cfg.admin_chat_id,
+            panel_text(clean_title(v.title), v.company, v.salary,
+                       proposer=proposer),
             markup=panel_keyboard(job_id),
         )
     except Exception as e:  # noqa: BLE001 — панель не критична: /pending достанет
         log.warning("Панель модерации job %s не ушла: %s", job_id, e)
 
 
-async def offer_manual_moderation(user_id: int, v, services) -> str:
-    """Ручная вакансия (текст/файл от владельца) → очередь модерации.
+PROPOSE_MAX_PER_DAY = 3
+_PROPOSE_LOG_KEY = "propose_log"
 
-    Вызывается из авто-карточек после рендера: владелец прислал описание
-    вакансии сам — бот собрал карточку, и под ней появляется та же панель
-    «✅ Опубликовать / ❌ Отклонить», что у вакансий из фида. job_id
-    текстовых вакансий детерминированный (crc32 текста, 700M+): тот же
-    текст снова → та же вакансия, панель не дублируется.
+
+def _propose_allowed(db, user_id: int) -> bool:
+    """Антиспам предложки: не больше PROPOSE_MAX_PER_DAY за 24 ч на автора.
+
+    Счётчик в settings-JSON (переживает перезапуски ранов): ключ — id автора,
+    значение — timestamps последних предложений; старше 24 ч вычищаются при
+    каждом обращении. Ошибка JSON (битая запись) трактуется как пусто.
+    """
+    raw = (db.get_setting(_PROPOSE_LOG_KEY, "") or "").strip()
+    try:
+        log_map = json.loads(raw) if raw else {}
+    except ValueError:
+        log_map = {}
+    if not isinstance(log_map, dict):
+        log_map = {}
+    now = time.time()
+    window = now - 24 * 3600
+    stamps = [t for t in log_map.get(str(user_id), [])
+              if isinstance(t, (int, float)) and t > window]
+    if len(stamps) >= PROPOSE_MAX_PER_DAY:
+        return False
+    stamps.append(now)
+    # заодно чистим чужие протухшие записи, чтобы ключ не рос вечно
+    log_map = {
+        uid: [t for t in ts if isinstance(t, (int, float)) and t > window]
+        for uid, ts in log_map.items() if isinstance(ts, list)
+    }
+    log_map[str(user_id)] = stamps
+    db.set_setting(_PROPOSE_LOG_KEY, json.dumps(log_map))
+    return True
+
+
+async def offer_manual_moderation(
+    user_id: int, v, services, proposer: str = "",
+) -> str:
+    """Ручная вакансия (текст/файл) → очередь модерации.
+
+    Вызывается из авто-карточек после рендера: автор прислал описание
+    вакансии — бот собрал карточку, и она встаёт в очередь модерации.
+    Владелец: панель под его же карточкой (как раньше). НЕ-владелец
+    (предложка): полная карточка + панель уходят ВЛАДЕЛЬЦУ в личку
+    (строка «Предложил: …» в панели), автору хендлер отвечает вежливым
+    текстом. job_id текстовых вакансий детерминированный (crc32 текста,
+    700M+): тот же текст снова → та же вакансия, панель не дублируется.
 
     Исходы:
     'off'     — канал публикаций не задан (модерация выключена);
-    'foreign' — приславший не владелец (канал владельца — его решения);
+    'limit'   — не-владелец исчерпал суточный лимит предложений;
     'pending' — уже в очереди (панель не дублируем, /pending покажет);
     'posted'  — уже опубликована/закрыта/удалена;
-    'queued'  — панель поставлена (в т.ч. повторно после «Отклонить»).
+    'queued'  — панель поставлена (в т.ч. повторно после «Отклонить»);
+    'proposed'— предложение не-владельца поставлено в очередь владельцу.
     """
     cfg, db = services.cfg, services.db
     if not moderation_active(cfg, db):
         return "off"
-    if cfg.admin_chat_id and user_id != cfg.admin_chat_id:
-        return "foreign"
+    is_owner = not cfg.admin_chat_id or user_id == cfg.admin_chat_id
     job = db.get_job(v.job_id)
     status = (job.get("mod_status") or "") if job else ""
     if status == "queue":
         return "pending"
     if status in ("posted", "closed", "deleted"):
         return "posted"
+    if not is_owner and not _propose_allowed(db, user_id):
+        # лимит после дедупа: повторы того же текста квоту не тратят
+        return "limit"
     if job is None:
         # карточка уже доставлена рендером авто-карточки — это 'sent',
         # а не 'new': конвейер доставки её не ждёт
@@ -189,6 +250,19 @@ async def offer_manual_moderation(user_id: int, v, services) -> str:
     if status == "no":
         # «Отклонить» не навсегда: тот же текст снова предложит панель
         db.set_mod(v.job_id, "")
+    if not is_owner:
+        # ПРЕДЛОЖКА: карточку видит владелец (автор уже получил свою),
+        # панель — с автором предложения; дедуп выше общий.
+        try:
+            await services.sender.send_vacancy(
+                cfg.admin_chat_id, v, display="classic",
+            )
+        except Exception as e:  # noqa: BLE001 — карточка не критична, панель важнее
+            log.warning("Карточка предложки job %s не ушла: %s", v.job_id, e)
+        await queue_for_moderation(
+            v.job_id, v, cfg, db, services.sender, True, proposer=proposer,
+        )
+        return "proposed"
     await queue_for_moderation(v.job_id, v, cfg, db, services.sender, True)
     return "queued"
 
