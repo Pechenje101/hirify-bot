@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -990,7 +991,15 @@ async def cmd_pending(message: Message, services: Services):
         await message.answer(header + "Очередь пуста — все решения приняты." + extra,
                              parse_mode="HTML")
         return
-    await message.answer(header, parse_mode="HTML")
+    # Большой хвост старых вакансий: /pending показывает FIFO-верх (старые
+    # первыми) — свежие панели в таком хвосте не видны. Предлагаем списание.
+    stale_hint = ""
+    if st["queue"] > PENDING_TRIM_HINT_MIN:
+        stale_hint = (
+            f"\n💡 Хвост старше 7 дней можно списать: /pendingtrim"
+            f" (в очереди {st['queue']}, свежие панели тонут в старых)."
+        )
+    await message.answer(header + stale_hint, parse_mode="HTML")
     for r in rows:
         await services.sender.send_text(
             message.chat.id,
@@ -998,6 +1007,97 @@ async def cmd_pending(message: Message, services: Services):
                        str(r.get("salary") or "")),
             markup=panel_keyboard(int(r["job_id"])),
         )
+
+
+# Хвост очереди, при котором /pending подсказывает про /pendingtrim
+PENDING_TRIM_HINT_MIN = 30
+# Дефолт глубины списания /pendingtrim (дней)
+PENDING_TRIM_DEFAULT_DAYS = 7
+
+
+@router.message(Command("pendingtrim"))
+async def cmd_pendingtrim(message: Message, command: CommandObject,
+                          services: Services):
+    """Списать хвост очереди модерации (вакансии старше N дней).
+
+    Очередь копит ВСЁ, что бот доставил (конвейер модерации), и при большом
+    потоке растёт быстрее владельца: 700+ позиций превращают /pending в
+    витрину двухнедельной давности. Команда помечает старые queue-записи
+    как «отклонено» (mod_status='no') — статистика честная, БД чистится
+    ежедневным prune. Безопасно: только владелец, два шага (превью →
+    кнопка), решение обратимо повторной отправкой того же текста
+    (предложка) — фид-вакансии не возвращаются, но они и устарели.
+    """
+    if not await _ensure_private(message):
+        return
+    if not await _is_admin_guard(message, services):
+        return
+    days = PENDING_TRIM_DEFAULT_DAYS
+    if command.args:
+        try:
+            days = max(1, min(60, int(command.args.split()[0])))
+        except (ValueError, IndexError):
+            await message.answer(
+                "Использование: <code>/pendingtrim [дней]</code> — списать"
+                " из очереди всё старше N дней (по умолчанию 7).",
+                parse_mode="HTML")
+            return
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
+        timespec="seconds")
+    n = services.db.pending_older_count(cutoff)
+    st = services.db.moderation_stats()
+    if not n:
+        await message.answer(
+            f"☑️ Хвоста старше {days} дн. нет — в очереди {st['queue']},"
+            " и все они свежие. Списывать нечего.")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text=f"🗑 Списать {n}", callback_data=f"trim:ok:{days}"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="trim:no:0"),
+    ]])
+    await message.answer(
+        f"🧹 <b>Списание хвоста очереди</b>\n"
+        f"Старше <b>{days}</b> дн.: <b>{n}</b> вакансий из {st['queue']}.\n"
+        "Они будут помечены как «отклонено» — панели к ним больше не\n"
+        "вернутся (тот же текст в предложке покажет панель заново).\n\n"
+        "Списать?", parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("trim:"))
+async def on_trim_button(cb: CallbackQuery, services: Services):
+    """Подтверждение списания хвоста очереди (гарда владельца)."""
+    if (services.cfg.admin_chat_id and cb.from_user
+            and cb.from_user.id != services.cfg.admin_chat_id):
+        await cb.answer("Только для владельца бота", show_alert=True)
+        return
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3 or parts[1] != "ok":
+        await cb.answer("Отменено")
+        try:
+            if cb.message:
+                await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:  # noqa: BLE001 — best-effort
+            pass
+        return
+    try:
+        days = max(1, min(60, int(parts[2])))
+    except ValueError:
+        await cb.answer()
+        return
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
+        timespec="seconds")
+    n = services.db.trim_pending(cutoff)
+    st = services.db.moderation_stats()
+    try:
+        if cb.message:
+            await cb.message.edit_text(
+                f"🧹 Списано <b>{n}</b> вакансий старше {days} дн.\n"
+                f"В очереди осталось: <b>{st['queue']}</b> — /pending",
+                parse_mode="HTML", reply_markup=None)
+    except Exception as e:  # noqa: BLE001 — best-effort
+        log.debug("trim-панель не обновилась: %s", e)
+    await cb.answer(f"Списано: {n}")
 
 
 async def _is_admin_guard(message: Message, services: Services) -> bool:

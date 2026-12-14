@@ -576,6 +576,34 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def pending_older_count(self, cutoff_iso: str) -> int:
+        """Сколько вакансий в очереди СТАРШЕ cutoff (first_seen < cutoff).
+
+        Предпросмотр для /pendingtrim: владелец видит, сколько хвоста
+        спишется, ДО подтверждения.
+        """
+        with _LOCK:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs"
+                " WHERE mod_status='queue' AND first_seen < ?",
+                (cutoff_iso,),
+            ).fetchone()
+        return int(row["n"] or 0)
+
+    def trim_pending(self, cutoff_iso: str) -> int:
+        """Списать хвост очереди: mod_status='no' для queue-вакансий старше
+        cutoff. Возвращает сколько списано. Повторный вызов — noop (уже
+        решённые не трогает). Решение записывается как «отклонено», поэтому
+        попадает и в moderation_stats, и в гигиену БД (prune)."""
+        with _LOCK:
+            cur = self.conn.execute(
+                "UPDATE jobs SET mod_status='no'"
+                " WHERE mod_status='queue' AND first_seen < ?",
+                (cutoff_iso,),
+            )
+            self.conn.commit()
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
     def moderation_stats(self) -> dict:
         """Счётчики решений модерации — для шапки /pending и недельного отчёта."""
         with _LOCK:

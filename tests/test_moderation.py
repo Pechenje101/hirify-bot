@@ -147,6 +147,33 @@ def test_db_moderation_columns_and_queue():
     db.close()
 
 
+def test_db_trim_pending_tail():
+    """Списание хвоста очереди: старые queue → 'no', свежие не трогаем,
+    повторный вызов — noop, решённые (posted/no) не трогает вовсе."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    # 1, 2 — старые queue; 3 — свежая queue; 4 — старая, но уже posted
+    for jid, fs in ((1, "2026-12-01T10:00:00+00:00"), (2, "2026-12-03T09:00:00+00:00"),
+                    (3, "2026-12-14T10:00:00+00:00"), (4, "2026-12-02T08:00:00+00:00")):
+        db.add_job(jid, f"s{jid}", f"https://t.me/x/{jid}", title=f"Job {jid}")
+        db.mark_job(jid, "sent")
+        db.conn.execute("UPDATE jobs SET first_seen=? WHERE job_id=?", (fs, jid))
+        db.save_moderation(jid, "{}")
+    db.mark_posted(4, 555)                            # 4 — решена: 'posted'
+    db.conn.commit()
+
+    cutoff = "2026-12-10T00:00:00+00:00"
+    assert db.pending_older_count(cutoff) == 2        # 1 и 2; posted-4 не считается
+    assert db.trim_pending(cutoff) == 2
+    assert db.get_job(1)["mod_status"] == "no"
+    assert db.get_job(2)["mod_status"] == "no"
+    assert db.get_job(3)["mod_status"] == "queue"     # свежая осталась
+    assert db.get_job(4)["mod_status"] == "posted"    # решённая не тронута
+    assert db.trim_pending(cutoff) == 0               # повторный вызов — noop
+    st = db.moderation_stats()
+    assert st["queue"] == 1 and st["rejected"] == 2
+    db.close()
+
+
 def test_migration_from_old_db():
     """База до модерации получает колонки при открытии (ALTER TABLE)."""
     import sqlite3
