@@ -77,6 +77,10 @@ jobs:
       - name: Запуск бота (до 330 минут)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          # Витрина предложки: ТОКЕН ВТОРОГО бота (@BotFather), которому
+          # рекрутеры шлют вакансии на модерацию. Живёт в том же процессе
+          # (одна БД, один конвейер); пусто — предложку принимает основной бот.
+          PROPOSE_BOT_TOKEN: ${{ secrets.PROPOSE_BOT_TOKEN }}
           # ── hirify: официальный REST/Agent API (миграция с cookie) ──────
           # Ключ агента (https://hirify.me/mcp-api, входит в Hirify Plus).
           # ТОЛЬКО в секретах репозитория (секрет HIRIFY_AGENT_KEY), никогда

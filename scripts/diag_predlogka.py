@@ -30,7 +30,7 @@ import httpx  # noqa: E402
 
 from app.config import load_config  # noqa: E402
 from app.db import Database  # noqa: E402
-from app.moderation import moderation_active, moderation_target  # noqa: E402
+from app.moderation import moderation_target  # noqa: E402
 from app.tg_groups import parse_embed_html  # noqa: E402
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -246,6 +246,30 @@ def main() -> int:
                 "умереть: docker ps / ps aux | grep main.py, оставьте один.")
         elif lem:
             print(f"Последняя ошибка доставки: {lem}")
+        # 3б) propose-бот (витрина предложки, PROPOSE_BOT_TOKEN)
+        ptok = (getattr(cfg, "propose_bot_token", "") or "").strip()
+        if not ptok:
+            print("Предложка-бот (PROPOSE_BOT_TOKEN): НЕ ЗАДАН — предложку "
+                  "принимает сам основной бот в личке")
+        elif ptok == token:
+            problems.append(
+                "PROPOSE_BOT_TOKEN совпадает с BOT_TOKEN: два поллинга одного "
+                "токена = 409 Conflict. Впишите в секрет токен ДРУГОГО бота "
+                "(витрина, например «Предложка…»).")
+        else:
+            pme = tg(ptok, "getMe")
+            if pme.get("ok"):
+                print(f"Предложка-бот: ок — @{pme['result'].get('username')} "
+                      f"(id {pme['result']['id']}) — вакансии на модерацию "
+                      "шлют ЕМУ; карточки и панели уходят владельцу из "
+                      f"основного бота @{bot_username}")
+                ok.append("предложка-бот @"
+                          f"{pme['result'].get('username')} жив")
+            else:
+                problems.append(
+                    f"PROPOSE_BOT_TOKEN невалиден ({pme.get('description')}): "
+                    "предложка-бот не запустится. Возьмите свежий токен в "
+                    "@BotFather (/mybots → API Token) и обновите секрет.")
         admin_id = cfg.admin_chat_id
         if admin_id:
             chat = tg(token, "getChat", {"chat_id": admin_id})

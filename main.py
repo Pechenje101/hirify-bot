@@ -20,6 +20,7 @@ from app.db import Database
 from app.hirify import HirifyClient
 from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
+from app.propose_bot import start_propose_bot
 from app.sender import VacancySender
 from app.services import Services
 
@@ -128,6 +129,10 @@ async def run() -> None:
         # в зазор между ранами, обрабатываются новым раном, а не теряются
         dp.start_polling(bot, drop_pending_updates=cfg.drop_pending_updates),
     )
+    # propose-бот (PROPOSE_BOT_TOKEN, витрина предложки): второй поллинг в
+    # этом же процессе. None — токен не задан/бит: предложку принимает
+    # основной бот, работа не прерывается.
+    propose_task = await start_propose_bot(cfg, services)
 
     async def _run_timer() -> None:
         """RUN_MAX_MINUTES (режим GitHub Actions): плавная остановка до лимита job'а."""
@@ -150,6 +155,8 @@ async def run() -> None:
             timer_task.cancel()
         monitor.stop()
         monitor_task.cancel()
+        if propose_task is not None:
+            propose_task.cancel()  # поллинг propose-бота умирает вместе с раном
         try:
             await monitor_task  # даём фоновому циклу корректно завершиться
         except asyncio.CancelledError:

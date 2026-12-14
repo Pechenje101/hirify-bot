@@ -24,6 +24,7 @@ jobs:
       - name: Цепочка предложки (конфиг → БД → Bot API → чат-источник)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PROPOSE_BOT_TOKEN: ${{ secrets.PROPOSE_BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           GROUP_SOURCES: 'cyprusithr'
           POST_CHANNEL_ID: ''
