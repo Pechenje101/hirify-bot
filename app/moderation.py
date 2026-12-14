@@ -258,6 +258,12 @@ async def offer_manual_moderation(
     if status == "no":
         # «Отклонить» не навсегда: тот же текст снова предложит панель
         db.set_mod(v.job_id, "")
+    # Витрина предложки (PROPOSE_BOT_TOKEN): карточка и панель модерации
+    # уходят владельцу ОТ БОТА ПРЕДЛОЖКИ — вся модерация живёт в его чате,
+    # кнопки обрабатывает его поллинг (см. propose_bot.py). Публикация в
+    # канал и рассылка подписчикам остаются за ОСНОВНЫМ ботом (publish_job
+    # использует services.sender). Без витрины — основной бот, как раньше.
+    mod_sender = services.moderation_sender or services.sender
     if not is_owner:
         # ПРЕДЛОЖКА: карточку видит владелец (автор уже получил свою),
         # панель — с автором предложения; дедуп выше общий. Если панель
@@ -265,16 +271,16 @@ async def offer_manual_moderation(
         # честно сообщаем автору: вакансия ушла «в никуда», а не «на
         # модерацию» — иначе автор ждёт, а владелец не получает ничего.
         try:
-            await services.sender.send_vacancy(
+            await mod_sender.send_vacancy(
                 cfg.admin_chat_id, v, display="classic",
             )
         except Exception as e:  # noqa: BLE001 — карточка не критична, панель важнее
             log.warning("Карточка предложки job %s не ушла: %s", v.job_id, e)
         panel_sent = await queue_for_moderation(
-            v.job_id, v, cfg, db, services.sender, True, proposer=proposer,
+            v.job_id, v, cfg, db, mod_sender, True, proposer=proposer,
         )
         return "proposed" if panel_sent else "owner_fail"
-    await queue_for_moderation(v.job_id, v, cfg, db, services.sender, True)
+    await queue_for_moderation(v.job_id, v, cfg, db, mod_sender, True)
     return "queued"
 
 

@@ -8,14 +8,18 @@
 
 Как живёт: В ТОМ ЖЕ ПРОЦЕССЕ, что и основной бот (main.py запускает
 второй поллинг). Одна БД, один конвейер модерации, один сайдкар-снапшот
-БД — никакой гонки двух процессов. Умеет ровно одно:
+БД — никакой гонки двух процессов. Умеет:
 
 - принимает в ЛИЧКЕ текст вакансии или файл .txt/.md;
 - автору показывает сводку + карточку (классикой) и отвечает исходом
   предложения (PROPOSED_* из texts.py);
-- карточка + панель модерации уходят владельцу ИЗ ОСНОВНОГО бота —
-  «✅ Опубликовать» нажимается в чате владельца с ОСНОВНЫМ ботом, как
-  и раньше.
+- карточка предложения + панель модерации («✅ Опубликовать / ❌
+  Отклонить») уходят владельцу ИМЕННО ОТ ЭТОГО БОТА — вся модерация
+  живёт в чате с витриной: кнопки обрабатывает ЕГО поллинг
+  (moderation_callback_entry), /pending показывает очередь отсюда же;
+- публикация одобренного в канал и рассылка подписчикам остаются за
+  ОСНОВНЫМ ботом (publish_job и конвейер доставки используют
+  services.sender).
 
 Команды рассылки (/fresh, /digest, /settings…) propose-бот НЕ берёт:
 это роль основного бота. В чаты/группы propose-бот добавлять не нужно
@@ -34,7 +38,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
 from . import texts
 from .handlers import (  # noqa: F401 — переиспользуем автокарточный конвейер
@@ -43,7 +47,10 @@ from .handlers import (  # noqa: F401 — переиспользуем авто�
     AUTOCARD_TEXT_MAX,
     _card_summary,
     _decode_doc,
+    _is_admin,
     _proposer_label,
+    moderation_callback_entry,
+    pending_report,
 )
 from .moderation import PROPOSE_MAX_PER_DAY, offer_manual_moderation
 from .sender import VacancySender
@@ -53,6 +60,33 @@ from .textparse import looks_like_vacancy, parse_vacancy_text
 log = logging.getLogger("hirify.propose_bot")
 
 router = Router()
+
+# Кнопки панели модерации и /pending: панели приходят владельцу от ЭТОГО
+# бота, поэтому нажатия и команду обслуживает ЕГО поллинг (одна БД —
+# решения видны основному боту мгновенно).
+mod_router = Router()
+
+
+@mod_router.callback_query(F.data.startswith("mod:"))
+async def propose_moderation_cb(cb: CallbackQuery, services: Services):
+    """«✅ Опубликовать / ❌ Отклонить / 🔒 Закрыть / 🗑 Удалить» в чате витрины.
+
+    Ветка та же, что у основного бота (одна точка входа): публикация в
+    канал идёт основным ботом, панель правится здесь — сообщение принадлежит
+    этому боту."""
+    await moderation_callback_entry(cb, services)
+
+
+@mod_router.message(Command("pending"))
+async def propose_pending(message: Message, services: Services):
+    """Очередь модерации в чате витрины: панели со свежими кнопками."""
+    if message.chat.type != "private":
+        return
+    if not _is_admin(services.cfg, message):
+        await message.answer("🔒 Команда доступна только администратору бота.")
+        return
+    sender = services.moderation_sender or VacancySender(message.bot, services.cfg)
+    await pending_report(message.chat.id, services, sender)
 
 _PROPOSE_OUTCOMES = {
     "proposed": texts.PROPOSED_OK,
@@ -81,8 +115,9 @@ async def _process_proposal(message: Message, raw: str, services: Services) -> N
     """Общий конвейер: распознать → карточка автору → очередь владельцу.
 
     Автору — сводка + карточка классикой (видит, что именно уйдёт) и
-    исход предложения. Владельцу карточка+панель уходят ИЗ ОСНОВНОГО
-    бота (services.sender): propose-бот ничего не публикует.
+    исход предложения. Владельцу карточка+панель уходят ОТ БОТА
+    ПРЕДЛОЖКИ (services.moderation_sender): панель и её кнопки живут
+    в чате витрины. Без витрины — от основного бота (как раньше).
     """
     raw = (raw or "").strip()
     if not raw or not looks_like_vacancy(raw):
@@ -112,7 +147,7 @@ async def _process_proposal(message: Message, raw: str, services: Services) -> N
         )
         return
     if is_owner:
-        # панель уйдёт в чат владельца с ОСНОВНЫМ ботом — говорим куда
+        # панель уйдёт в этот же чат от бота предложки — говорим куда
         await message.answer(
             texts.PROPOSE_OWNER_ACK if outcome == "queued"
             else texts.PROPOSE_OWNER_PENDING)
@@ -180,8 +215,16 @@ async def start_propose_bot(cfg, services: Services) -> asyncio.Task | None:
     dp = Dispatcher()
     dp["services"] = services
     dp.include_router(router)
+    dp.include_router(mod_router)
+    # витрина становится отправителем модерации: панели, карточки
+    # предложений и /pending уходят владельцу от ЭТОГО бота — и кнопки
+    # обслуживает его поллинг (mod_router). Основной бот продолжает
+    # публиковать в канал и рассылать подписчикам (services.sender).
+    services.moderation_sender = VacancySender(pbot, cfg)
+    services.monitor.moderation_sender = services.moderation_sender
     log.info("Предложка-бот запущен: @%s — вакансии шлют ЕМУ; карточки и "
-             "панели модерации уходят владельцу из основного бота",
+             "панели модерации уходят владельцу от него, кнопки и /pending "
+             "обслуживает его поллинг; публикация в канал — из основного бота",
              me.username)
     return asyncio.create_task(
         dp.start_polling(pbot, drop_pending_updates=cfg.drop_pending_updates),

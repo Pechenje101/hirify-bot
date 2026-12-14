@@ -19,3 +19,8 @@ class Services:
     sender: VacancySender
     monitor: Monitor
     rest: HirifyRestClient | None = None  # официальный REST/Agent API (rest-эпоха)
+    # витрина предложки (PROPOSE_BOT_TOKEN): панели модерации и карточки
+    # предложений уходят владельцу ЭТИМ ботом, кнопки жмутся в его чате;
+    # None (предложка не выделена) — всё идёт основным ботом, как раньше.
+    # Заполняется в start_propose_bot после валидации токена.
+    moderation_sender: VacancySender | None = None

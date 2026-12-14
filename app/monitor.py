@@ -95,11 +95,16 @@ def _msk_hour(ts: float | None = None) -> int:
 
 class Monitor:
     def __init__(self, client: HirifyClient, db: Database, sender: VacancySender, config,
-                 rest_client: HirifyRestClient | None = None):
+                 rest_client: HirifyRestClient | None = None,
+                 moderation_sender: VacancySender | None = None):
         self.cfg = config
         self.client = client
         self.db = db
         self.sender = sender
+        # витрина предложки (PROPOSE_BOT_TOKEN): панели модерации уходят от
+        # неё; None — панели идут основным ботом (self.sender), как раньше.
+        # Проставляется снаружи в start_propose_bot после валидации токена.
+        self.moderation_sender = moderation_sender
         # rest-эпоха: официальный клиент (создаётся снаружи — общий с кнопкой
         # контактов; здесь — ленивое создание для тестов/совместимости)
         self.rest: HirifyRestClient | None = rest_client
@@ -171,6 +176,10 @@ class Monitor:
         # окна над курсором чатов-источников (в памяти; переживать эстафету
         # ранов не обязаны — курсор в БД, окно лишь ускорение догонa)
         self._group_windows: dict[str, int] = {}
+
+    def mod_sender(self) -> VacancySender:
+        """Отправитель панелей модерации: витрина предложки или основной бот."""
+        return self.moderation_sender or self.sender
 
     @property
     def busy(self) -> bool:
@@ -1654,7 +1663,8 @@ class Monitor:
                     s["chat_id"] == self.cfg.admin_chat_id for s in recipients
                 )
                 await queue_for_moderation(
-                    job_id, v, self.cfg, self.db, self.sender, admin_got,
+                    job_id, v, self.cfg, self.db,
+                    self.mod_sender(), admin_got,
                 )
         else:
             attempts = self.db.bump_job_attempts(job_id)

@@ -149,9 +149,9 @@ def test_owner_proposal_gets_ack_and_queue(monkeypatch):
     patch_author_card(monkeypatch)
     msg = FakeMessage(uid=ADMIN, text=SAMPLE)
     asyncio.run(propose_bot._process_proposal(msg, SAMPLE, svc))
-    # владелец: карточка ушла ИЗ propose-бота в его чат, панель — из основного
+    # владелец: карточка ушла ИЗ propose-бота в его чат, панель — туда же
     assert cards_sent_to(msg.chat.id, svc)
-    assert any("Панель" in a and "основным ботом" in a for a in msg.answers)
+    assert any("Панель" in a and "сюда же" in a for a in msg.answers)
     assert svc.db.moderation_stats()["queue"] == 1
 
 
@@ -192,3 +192,177 @@ def test_start_propose_bot_guards(monkeypatch):
     assert asyncio.run(propose_bot.start_propose_bot(cfg, make_services())) is None
     cfg.propose_bot_token = "main-token"             # совпадает с BOT_TOKEN
     assert asyncio.run(propose_bot.start_propose_bot(cfg, make_services())) is None
+
+
+# ------------------------------------------------ витрина = отправитель
+# модерации (панели и карточки предложений — от propose-бота)
+
+
+class ModSender:
+    """Stub services.moderation_sender: витрина предложки как отправитель."""
+
+    def __init__(self):
+        self.texts: list[tuple[int, str, object]] = []
+        self.vacancies: list = []
+
+    async def send_vacancy(self, chat_id, v, **kw):
+        self.vacancies.append((chat_id, v.title))
+        return "classic"
+
+    async def send_text(self, chat_id, html, markup=None):
+        self.texts.append((chat_id, html, markup))
+
+
+def test_foreign_proposal_panel_via_propose_bot(monkeypatch):
+    """Витрина задана: карточка предложения + панель уходят от НЕЁ, а не от
+    основного бота — вся модерация живёт в чате propose-бота."""
+    svc = make_services()
+    patch_author_card(monkeypatch)
+    mod = ModSender()
+    svc.moderation_sender = mod
+    msg = FakeMessage(uid=777, text=SAMPLE)
+    asyncio.run(propose_bot._process_proposal(msg, SAMPLE, svc))
+    # владельцу — через витрину: карточка классикой + панель с кнопками
+    assert mod.vacancies and mod.vacancies[-1][0] == ADMIN
+    panels = [t for t in mod.texts if "Модерация" in t[1]]
+    assert panels and panels[-1][0] == ADMIN and panels[-1][2] is not None
+    # основной бот ничего не отправлял
+    assert svc.owner_sender.vacancies == [] and svc.owner_sender.texts == []
+
+
+def test_owner_proposal_panel_via_propose_bot(monkeypatch):
+    """Владелец предложил сам: панель приходит в тот же чат от витрины."""
+    svc = make_services()
+    patch_author_card(monkeypatch)
+    mod = ModSender()
+    svc.moderation_sender = mod
+    msg = FakeMessage(uid=ADMIN, text=SAMPLE)
+    msg.chat.id = ADMIN  # владелец пишет из своего чата с ботом
+    asyncio.run(propose_bot._process_proposal(msg, SAMPLE, svc))
+    panels = [t for t in mod.texts if "Модерация" in t[1]]
+    assert panels and panels[-1][0] == msg.chat.id
+    assert any("сюда же" in a for a in msg.answers)
+    assert svc.owner_sender.texts == []
+
+
+def test_without_propose_sender_owner_outputs_unchanged(monkeypatch):
+    """Без витрины (moderation_sender=None) — прежнее поведение: основной бот."""
+    svc = make_services()
+    patch_author_card(monkeypatch)
+    assert svc.moderation_sender is None
+    msg = FakeMessage(uid=777, text=SAMPLE)
+    asyncio.run(propose_bot._process_proposal(msg, SAMPLE, svc))
+    assert svc.owner_sender.vacancies and svc.owner_sender.texts
+    assert svc.db.moderation_stats()["queue"] == 1
+
+
+def test_monitor_mod_sender_fallback():
+    """Monitor.mod_sender(): витрина задана — она; нет — основной бот."""
+    cfg = Config(bot_token="x")
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_modsnd_")) / "t.db")
+    owner_sender = OwnerSender()
+    mon = Monitor(object(), db, owner_sender, cfg)
+    assert mon.mod_sender() is owner_sender
+    mod = ModSender()
+    mon.moderation_sender = mod
+    assert mon.mod_sender() is mod
+
+
+def test_propose_pending_sends_panels_via_propose_sender(monkeypatch):
+    """/pending витрины: панели очереди уходят от propose-отправителя."""
+    from app.handlers import pending_report
+
+    svc = make_services()
+    patch_author_card(monkeypatch)
+    msg = FakeMessage(uid=777, text=SAMPLE)
+    asyncio.run(propose_bot._process_proposal(msg, SAMPLE, svc))  # → очередь
+    mod = ModSender()
+    svc.moderation_sender = mod
+    asyncio.run(pending_report(ADMIN, svc, mod))
+    assert mod.texts, "шапка + панели должны уйти через витрину"
+    assert any("Модерация канала" in t[1] for t in mod.texts)
+    # панель вакансии с кнопкой пришла с её job_id
+    assert any(t[2] is not None for t in mod.texts)
+
+
+def test_propose_moderation_cb_delegates(monkeypatch):
+    """Колбэк кнопки в чате витрины попадает в общую точку входа модерации."""
+    seen: list[tuple[str, Services]] = []
+
+    async def fake_entry(cb, services):
+        seen.append((cb.data, services))
+
+    monkeypatch.setattr(propose_bot, "moderation_callback_entry", fake_entry)
+    svc = make_services()
+    cb = types.SimpleNamespace(data="mod:ok:123", message=None)
+    asyncio.run(propose_bot.propose_moderation_cb(cb, svc))
+    assert seen == [("mod:ok:123", svc)]
+
+
+# ------------------------------------------------ wiring в start_propose_bot
+
+
+class FakeBot:
+    """Минимальный aiogram.Bot: getMe отвечает, токен запоминает."""
+
+    instances: list["FakeBot"] = []
+
+    def __init__(self, token=None, default=None):
+        self.token = token
+        FakeBot.instances.append(self)
+
+    async def get_me(self):
+        return types.SimpleNamespace(username="propose_vitrina")
+
+
+class FakeDispatcher:
+    """Dispatcher без сети: include_router пишет в список, start_polling —
+    корутина-заглушка (закрывается сразу — поллинг в тесте не нужен)."""
+
+    instances: list["FakeDispatcher"] = []
+
+    def __init__(self, *a, **kw):
+        self.routers: list = []
+        self.data: dict = {}
+        FakeDispatcher.instances.append(self)
+
+    def __setitem__(self, k, v):
+        self.data[k] = v
+
+    def include_router(self, r):
+        self.routers.append(r)
+
+    async def start_polling(self, *a, **kw):  # pragma: no cover — не запускается
+        return None
+
+
+def test_start_propose_bot_wires_moderation_sender(monkeypatch):
+    """Старт витрины: moderation_sender (services + monitor) — отправитель,
+    привязанный к боту предложки; колбэки-роутер включён в диспетчер."""
+    cfg = Config(bot_token="main-token")
+    cfg.propose_bot_token = "propose-token"
+    svc = make_services()
+    sent: list[ModSender] = []
+
+    def factory(bot, cfg2):
+        s = ModSender()
+        s.bot = bot
+        sent.append(s)
+        return s
+
+    monkeypatch.setattr(propose_bot, "VacancySender", factory)
+    monkeypatch.setattr(propose_bot, "Bot", FakeBot)
+    monkeypatch.setattr(propose_bot, "Dispatcher", FakeDispatcher)
+    FakeDispatcher.instances.clear()
+    # create_task поллинга не нужен: закрываем корутину, наружу — маркер
+    marker = object()
+    monkeypatch.setattr(propose_bot.asyncio, "create_task",
+                        lambda coro, name=None: (coro.close(), marker)[1])
+    task = asyncio.run(propose_bot.start_propose_bot(cfg, svc))
+    assert task is marker
+    assert sent and sent[-1].bot.token == "propose-token"
+    assert svc.moderation_sender is sent[-1]
+    assert svc.monitor.moderation_sender is sent[-1]
+    # диспетчер витрины несёт оба роутера: приём вакансий + кнопки модерации
+    assert len(FakeDispatcher.instances) == 1
+    assert len(FakeDispatcher.instances[0].routers) == 2

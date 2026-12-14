@@ -869,9 +869,15 @@ async def _strip_panel_keyboard(cb: CallbackQuery) -> None:
             log.debug("best-effort действие не удалось — уже без кнопок / сообщение удалено: %s", e)
 
 
-@router.callback_query(F.data.startswith("mod:"))
-async def on_moderation_button(cb: CallbackQuery, services: Services):
-    """Кнопки панели модерации: парсинг payload + гарда владельца → ветка."""
+async def moderation_callback_entry(cb: CallbackQuery, services: Services) -> None:
+    """Общая точка входа кнопок панели модерации для ОБОИХ поллингов.
+
+    Основной бот регистрирует её на своём роутере (on_moderation_button),
+    витрина предложки (propose_bot.py) — на своём: панели модерации теперь
+    приходят владельцу от бота предложки, и нажатия прилетают в ЕГО апдейты.
+    Публикация/закрытие/удаление внутри веток бьёт в канал из ОСНОВНОГО
+    бота (publish_job и компания используют services.sender).
+    """
     parts = (cb.data or "").split(":")
     if len(parts) != 3:
         await cb.answer()
@@ -898,6 +904,12 @@ async def on_moderation_button(cb: CallbackQuery, services: Services):
         await _mod_reject(cb, job_id, services)
     else:
         await cb.answer()
+
+
+@router.callback_query(F.data.startswith("mod:"))
+async def on_moderation_button(cb: CallbackQuery, services: Services):
+    """Кнопки панели модерации: парсинг payload + гарда владельца → ветка."""
+    await moderation_callback_entry(cb, services)
 
 
 async def _mod_publish(cb: CallbackQuery, job_id: int, services: Services) -> None:
@@ -974,13 +986,10 @@ async def _mod_done(cb: CallbackQuery, text: str, services: Services, markup=Non
         log.debug("best-effort действие не удалось: %s", e)
 
 
-@router.message(Command("pending"))
-async def cmd_pending(message: Message, services: Services):
-    """Очередь модерации заново: панели со свежими кнопками."""
-    if not await _ensure_private(message):
-        return
-    if not await _is_admin_guard(message, services):
-        return
+async def pending_report(chat_id: int, services: Services, sender) -> None:
+    """Тело /pending: шапка-статистика + панели очереди через ПЕРЕДАННОГО
+    отправителя. Основной бот вызывает с services.sender, витрина предложки
+    (propose_bot.py) — со своим (панели уходят от неё, кнопки жмутся там же)."""
     rows = services.db.pending_moderation(8)
     st = services.db.moderation_stats()
     header = (
@@ -993,8 +1002,8 @@ async def cmd_pending(message: Message, services: Services):
             "\n⚠️ Канал не задан: сначала /setchannel <@имя> — бот должен быть "
             "админом канала с правом постить."
         )
-        await message.answer(header + "Очередь пуста — все решения приняты." + extra,
-                             parse_mode="HTML")
+        await sender.send_text(
+            chat_id, header + "Очередь пуста — все решения приняты." + extra)
         return
     # Большой хвост старых вакансий: /pending показывает FIFO-верх (старые
     # первыми) — свежие панели в таком хвосте не видны. Предлагаем списание.
@@ -1004,14 +1013,24 @@ async def cmd_pending(message: Message, services: Services):
             f"\n💡 Хвост старше 7 дней можно списать: /pendingtrim"
             f" (в очереди {st['queue']}, свежие панели тонут в старых)."
         )
-    await message.answer(header + stale_hint, parse_mode="HTML")
+    await sender.send_text(chat_id, header + stale_hint)
     for r in rows:
-        await services.sender.send_text(
-            message.chat.id,
+        await sender.send_text(
+            chat_id,
             panel_text(str(r.get("title") or ""), str(r.get("company") or ""),
                        str(r.get("salary") or "")),
             markup=panel_keyboard(int(r["job_id"])),
         )
+
+
+@router.message(Command("pending"))
+async def cmd_pending(message: Message, services: Services):
+    """Очередь модерации заново: панели со свежими кнопками."""
+    if not await _ensure_private(message):
+        return
+    if not await _is_admin_guard(message, services):
+        return
+    await pending_report(message.chat.id, services, services.sender)
 
 
 # Хвост очереди, при котором /pending подсказывает про /pendingtrim
