@@ -183,8 +183,14 @@ async def propose_document(message: Message, services: Services):
 
 @router.message(F.text)
 async def propose_text(message: Message, services: Services):
-    """Текст в личке — кандидат в вакансию (в группах молчим)."""
+    """Текст в личке — кандидат в вакансию (в группах молчим).
+
+    Слэш-команды не вакансии: молча пропускаем — свои команды (/start,
+    /help, /pending) разбираются роутерами раньше, неизвестные не должны
+    превращаться в подсказку «не похоже на вакансию»."""
     if message.chat.type != "private":
+        return
+    if (message.text or "").startswith("/"):
         return
     await _process_proposal(message, message.text or "", services)
 
@@ -214,8 +220,10 @@ async def start_propose_bot(cfg, services: Services) -> asyncio.Task | None:
         return None
     dp = Dispatcher()
     dp["services"] = services
-    dp.include_router(router)
+    # mod_router ПЕРВЫМ: его /pending не должен попадать в catch-all F.text
+    # приёмника вакансий (aiogram опрашивает роутеры по порядку включения)
     dp.include_router(mod_router)
+    dp.include_router(router)
     # витрина становится отправителем модерации: панели, карточки
     # предложений и /pending уходят владельцу от ЭТОГО бота — и кнопки
     # обслуживает его поллинг (mod_router). Основной бот продолжает
