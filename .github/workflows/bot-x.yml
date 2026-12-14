@@ -1,0 +1,167 @@
+name: bot-x
+
+# ── ПРОЕКТ X: OpenToWork (основной бот + витрина предложки) ───────────────────
+# Тот же код, что и у bot.yml, но ПОЛНОСТЬЮ самостоятельное развёртывание:
+#   • основной бот  — секрет BOT_TOKEN_X         (@Opentowork12_bot)
+#   • витрина предложки — PROPOSE_BOT_TOKEN_X    (@hrvakslol_bot, второй поллинг
+#     в этом же процессе: одна БД, один конвейер модерации — см. app/propose_bot)
+#   • владелец      — ADMIN_CHAT_ID_X
+#   • СВОЯ БД: data/opentowork_bot.db (DB_PATH) — состояние НЕ пересекается
+#     с проектом А (data/hirify_bot.db): свои подписчики, своя очередь
+#     модерации, свой канал публикаций. Канал НЕ наследуется: задать
+#     /setchannel в личке @Opentowork12_bot, либо просто добавить бота
+#     админом в канал проекта X — привяжется сам по первому посту.
+#   • cookie hirify НЕ общие: HIRIFY_COOKIE пуст — бесплатный путь (публичный
+#     REST + резолв контактов). Свой ключ: секрет HIRIFY_AGENT_KEY_X.
+# Триггеры: workflow_dispatch (ручной запуск/перезапуск) + страховочный cron
+# каждые 4 ч. Push-триггера НЕТ сознательно: код общий с проектом А, и каждый
+# пуш поднимал бы проект X впустую, пока BOT_TOKEN_X не задан.
+# Job живёт максимум 6 ч → бот сам выходит на 330-й минуте, коммитит свою БД
+# и перезапускает workflow bot-x (эстафета).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */4 * * *'
+
+concurrency:
+  group: bot-x
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # коммит data/opentowork_bot.db
+  actions: write    # self-dispatch (эстафета)
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Свежая БД проекта X с main
+        run: |
+          sleep 30
+          git fetch origin main
+          git checkout origin/main -- data/opentowork_bot.db \
+            || echo "БД проекта X на main ещё нет — стартуем с чистой"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+
+      - name: Запуск бота проекта X (до 330 минут)
+        env:
+          # основной бот проекта X (@Opentowork12_bot) — задать в секретах!
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN_X }}
+          # витрина предложки (@hrvakslol_bot): вакансии шлют ЕМУ, карточка и
+          # панель модерации уходят владельцу из основного бота
+          PROPOSE_BOT_TOKEN: ${{ secrets.PROPOSE_BOT_TOKEN_X }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID_X }}
+          # СВОЯ БД проекта X — не путать с data/hirify_bot.db проекта А
+          DB_PATH: 'data/opentowork_bot.db'
+          # контакты: официальный REST/Agent API; своего ключа нет — бесплатный
+          # путь (публичный REST, контакты резолвом в исходный ТГ-пост)
+          HIRIFY_SOURCE_MODE: 'rest'
+          HIRIFY_AGENT_KEY: ${{ secrets.HIRIFY_AGENT_KEY_X }}
+          CONTACTS_MODE: 'reveal'
+          CONTACTS_POLICY: 'free_only'
+          HIRIFY_LIST_PAGES: '2'
+          HIRIFY_DAILY_BUDGET: '4500'
+          # cookie НЕ общие с проектом А: свой аккаунт hirify.me → свой секрет
+          HIRIFY_COOKIE: ''
+          RUN_MAX_MINUTES: '330'
+          DROP_PENDING_UPDATES: '0'
+          INDUSTRY_STRICT: '1'
+          # канал публикаций проекта X: НЕ наследуется от проекта А — задать
+          # /setchannel @имя в личке @Opentowork12_bot или добавить бота
+          # админом в канал (auto-bind по первому посту)
+          POST_CHANNEL_ID: ''
+          CHAN_DIGEST_HOUR: '20'
+          WEEK_REPORT_HOUR: '20'
+          # источники-дополнение: публичные ТГ-каналы (читаются анонимно).
+          # Пока — тот же список, что у проекта А; скорректируйте под нишу X.
+          TG_CHANNELS: 'cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto'
+          # чаты-источники: читаются АНОНИМНО embed-виджетами (бот в чате не
+          # нужен, бот-участник лишь ускоряет). cyprusithr жив — проверено.
+          GROUP_SOURCES: 'cyprusithr'
+          HIRIFY_FEEDS: 'remote,global,crypto'
+          INDUSTRY_STRICT_TG: '0'
+          POLL_MINUTES: '60'
+          LOG_LEVEL: INFO
+        run: |
+          python main.py &
+          BOT_PID=$!
+          git config user.name  "hirify-bot"
+          git config user.email "actions@users.noreply.github.com"
+          # сайдкар: каждые 10 минут снапшот СВОЕЙ БД в main (sqlite .backup,
+          # plumbing-коммит — как у bot.yml, но файл проекта X)
+          LAST_BLOB=""
+          while kill -0 "$BOT_PID" 2>/dev/null; do
+            sleep 600
+            kill -0 "$BOT_PID" 2>/dev/null || break
+            [ -f data/opentowork_bot.db ] || continue
+            rm -f /tmp/opentowork_snap.db
+            sqlite3 data/opentowork_bot.db ".backup /tmp/opentowork_snap.db" \
+              || { echo "⚠️ Снапшот БД X не удался — следующий цикл догонит"; continue; }
+            sqlite3 /tmp/opentowork_snap.db "DELETE FROM settings WHERE key='hirify_cookie';" || true
+            BLOB=$(git hash-object -w /tmp/opentowork_snap.db) || continue
+            [ "$BLOB" != "$LAST_BLOB" ] || continue
+            git fetch origin main || true
+            BASE=$(git rev-parse origin/main 2>/dev/null || git rev-parse HEAD)
+            git read-tree "$BASE^{tree}"
+            git update-index --add --cacheinfo 100644,"$BLOB",data/opentowork_bot.db
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -p "$BASE" -m "chore(bot-x): состояние БД проекта X [skip ci]")
+            if git push origin "$NEW":refs/heads/main 2>/dev/null; then
+              git update-ref refs/heads/main "$NEW" 2>/dev/null || true
+              LAST_BLOB="$BLOB"
+              echo "✅ Снапшот БД X запушен ($(date -u +%H:%M:%SZ))"
+            else
+              echo "⚠️ Пуш БД X отклонён (main ушёл вперёд) — следующий цикл догонит"
+              git read-tree HEAD
+            fi
+          done
+          wait "$BOT_PID"
+
+      - name: Сохранить состояние проекта X (SQLite) в репозиторий
+        if: ${{ always() }}
+        run: |
+          git config user.name "hirify-bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [ -f data/opentowork_bot.db ]; then
+            sqlite3 data/opentowork_bot.db "DELETE FROM settings WHERE key='hirify_cookie';"
+            sqlite3 data/opentowork_bot.db "PRAGMA wal_checkpoint(TRUNCATE);" || true
+            git add -f data/opentowork_bot.db
+          fi
+          if git diff --cached --quiet; then
+            echo "Состояние проекта X не изменилось"
+          else
+            git commit -m "chore(bot-x): состояние БД проекта X [skip ci]"
+            git pull --rebase -X theirs --autostash || true
+            git push || echo "⚠️ Не удалось запушить БД X (продолжаем)"
+          fi
+
+      - name: "Эстафета: перезапустить бота проекта X"
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sleep 5
+          OTHERS=$(gh run list --workflow bot-x.yml --limit 15 --json databaseId,status \
+            | jq --arg id "${GITHUB_RUN_ID}" \
+              '[.[] | select(.databaseId != ($id | tonumber))
+                | select(.status == "queued" or .status == "in_progress")] | length')
+          if [ "${OTHERS:-0}" != "0" ]; then
+            echo "✅ В группе bot-x уже есть живой ран (${OTHERS}) — эстафету подхватывает он"
+            exit 0
+          fi
+          if gh workflow run bot-x.yml --ref "${GITHUB_REF_NAME}"; then
+            echo "✅ Новый ран bot-x запущен — эстафета продолжается"
+          else
+            echo "⚠️ Перезапуск bot-x не удался — подхватит страховочный cron"
+            exit 1
+          fi
