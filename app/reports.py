@@ -34,11 +34,12 @@ from __future__ import annotations
 
 import html as html_mod
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .moderation import moderation_target
+from .moderation import moderation_target, post_link_base as _link_base
 from .parsing import clean_title
 
 E = html_mod.escape
@@ -146,19 +147,6 @@ def render_week_report(db, now_msk: datetime) -> str:
 
 # ---------------------------------------------------------------- расписание
 
-async def _link_base(bot, target: int) -> str:
-    """Префикс ссылок на посты канала: у публичного — t.me/<имя>,
-    у приватного — t.me/c/<внутренний id> (работает для подписчиков)."""
-    try:
-        chat = await bot.get_chat(target)
-        if getattr(chat, "username", None):
-            return f"https://t.me/{chat.username}"
-    except Exception as e:  # noqa: BLE001 — дайджест уйдёт с внутренними ссылками
-        log.warning("get_chat(%s) не прошёл: ссылки дайджеста через t.me/c/…: %s", target, e)
-    s = str(target)
-    inner = s[4:] if s.startswith("-100") else s.lstrip("-")
-    return f"https://t.me/c/{inner}"
-
 
 def digest_keyboard(day: str) -> InlineKeyboardMarkup:
     """Панель проекта дайджеста: публикация в канал — только по этой кнопке
@@ -242,6 +230,20 @@ async def maybe_scheduled(cfg, db, sender) -> None:
     """
     msk = _msk_now()
     target = moderation_target(cfg, db)
+
+    # --- закреплённый дайджест прежнего канала (@Gambleworkvac): устаревшие
+    # вакансии должны исчезать и БЕЗ новых публикаций — прогоняем окно
+    # не чаще PIN_DIGEST_REFRESH_MIN (хеш внутри отсекает пустые правки;
+    # маркер ставим ДО прогона, чтобы сбой не долбил каждым проходом)
+    if cfg.pin_digest_channel and cfg.pin_digest_refresh_min > 0:
+        last = float(db.get_setting("pindigest_refreshed_at", "0") or 0)
+        if time.time() - last >= cfg.pin_digest_refresh_min * 60:
+            db.set_setting("pindigest_refreshed_at", f"{time.time():.0f}")
+            from .pin_digest import refresh_pin_digest  # локально — без цикла
+            try:
+                await refresh_pin_digest(sender.bot, cfg, db)
+            except Exception as e:  # noqa: BLE001 — витрина, не цикл
+                log.warning("Спринт закреплённого дайджеста не прошёл: %s", e)
 
     # --- вечерний дайджест (20:00 МСК): ПРОЕКТ владельцу, в канал — по кнопке.
     # Состав — ПОЛНЫЕ сутки: всё, что опубликовано в канал сегодня (даже

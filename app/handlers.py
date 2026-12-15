@@ -22,6 +22,7 @@ from .digest import (
     render_digest, selection_keyboard, selection_text, sessions, suggest,
 )
 from .gwvaki_site import push_jobs_json
+from .pin_digest import refresh_pin_digest
 from .hirify import HirifyAutomationError, HirifyRestrictedError
 from .hirify_rest import HirifyApiError, HirifyAuthError, HirifyQuotaError
 from .moderation import (
@@ -928,6 +929,10 @@ async def _mod_publish(cb: CallbackQuery, job_id: int, services: Services) -> No
             # витрина мини-аппа: jobs.json уходит на GitHub Pages; фон, чтобы
             # не задерживать ответ кнопки (исход — в лог, см. gwvaki_site)
             asyncio.create_task(push_jobs_json(services.cfg, services.db))
+            # и закреплённый дайджест прежнего канала — новая вакансия
+            # дописывается в закреп сразу (окно N дней, ссылки на посты)
+            asyncio.create_task(
+                refresh_pin_digest(services.sender.bot, services.cfg, services.db))
         else:
             note = f"☑️ Уже опубликована\n<b>{title}</b>"
         # панель управления постом (закрыть/удалить) — только для живого поста
@@ -954,6 +959,9 @@ async def _mod_close(cb: CallbackQuery, job_id: int, services: Services) -> None
         await cb.answer("🔒 Закрыта — замочек в посте, кнопки сняты")
         # витрина: в карточке появится плашка «закрыта»
         asyncio.create_task(push_jobs_json(services.cfg, services.db))
+        # и закреп прежнего канала: строка вакансии получит 🔒
+        asyncio.create_task(
+            refresh_pin_digest(services.sender.bot, services.cfg, services.db))
     elif out == "already":
         await cb.answer("Уже закрыта/решена")
     else:
@@ -970,6 +978,9 @@ async def _mod_delete(cb: CallbackQuery, job_id: int, services: Services) -> Non
         await cb.answer("🗑 Пост удалён")
         # витрина: удалённые посты из каталога исчезают
         asyncio.create_task(push_jobs_json(services.cfg, services.db))
+        # и из закреплённого дайджеста прежнего канала — тоже
+        asyncio.create_task(
+            refresh_pin_digest(services.sender.bot, services.cfg, services.db))
     elif out == "already":
         await cb.answer("Поста уже нет")
     else:

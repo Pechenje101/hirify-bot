@@ -1,0 +1,260 @@
+"""Закреплённый пост-дайджест в прежнем канале публикаций (@Gambleworkvac).
+
+Решение владельца 15.12.2026: вакансии публикуются в новый канал (@gwvaki),
+а прежний остаётся точкой входа — в нём живёт ОДИН закреплённый пост
+«все публикации за последние N дней» (по умолчанию 5, PIN_DIGEST_DAYS):
+
+- каждая строка — вакансия со ссылкой на её пост в новом канале
+  (t.me/gwvaki/<msg_id>), группировка по дням МСК, закрытые помечены 🔒;
+- новые публикации дописываются сразу (крючки публикации/закрытия/
+  удаления в handlers), устаревшие снимаются проходами монитора
+  (maybe_scheduled, не чаще PIN_DIGEST_REFRESH_MIN);
+- внизу — кнопка-ссылка на мини-апп (gwvaki_app_url): в каналах
+  web_app-кнопки недоступны (private chats only), URL-кнопка открывает
+  каталог в браузере Telegram и выглядит как приложение;
+- пост — обычное текстовое сообщение канала: владелец-админ может
+  править его руками; следующий автоспринт перепишет своим содержимым.
+
+Механика обновлений: msg_id поста и хеш последнего записанного текста
+лежат в настройках БД (переживают эстафету ранов). Хеш не совпал —
+edit_message_text; пост удалён руками/бит — создаём заново и
+переприкрепляем (pin замещает прежний: двух закрепов не бывает).
+Пусто PIN_DIGEST_CHANNEL — всё выключено и молчит (каждый проход —
+одна проверка env). Канал недоступен (права сняли) — WARNING, не
+исключение: конвейер публикаций важнее витрины.
+"""
+from __future__ import annotations
+
+import hashlib
+import html as html_mod
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from .db import Database
+from .moderation import NEW_POST_CHANNEL_NAME
+from .parsing import clean_title
+
+log = logging.getLogger("hirify.pin_digest")
+
+E = html_mod.escape
+
+_MSK = timezone(timedelta(hours=3))
+
+# Заголовок поста: «каталог за окно N дней» — окно в конфиге, здесь только
+# оформление (эмодзи-гамма канала: 📋 сводки, 🎲 каталог/мини-апп).
+HEAD_TMPL = ("📋 <b>GW · свежие вакансии</b>\n"
+             "<i>все публикации за последние {days} дн · обновлено {stamp} МСК</i>")
+
+# Хвост: честно предупреждаем про самоочистку и куда идут новые вакансии
+# (кнопка ниже ведёт в мини-апп с поиском и откликом).
+FOOTER = (
+    "\n\n—\n"
+    "<i>Список живёт сам: новые вакансии дописываются после публикации,\n"
+    f"старше окна — исчезают. Новые вакансии публикуются в {NEW_POST_CHANNEL_NAME}.</i>"
+)
+
+# Строка, когда в окне пусто (пост всё равно существует и закреплён —
+# подписчик должен видеть живую точку входа, а не пустоту).
+EMPTY_BODY = "\n\nПока пусто — вакансии появятся после первых публикаций."
+
+TITLE_MAX = 60
+META_MAX = 40
+
+# Настройки БД.
+KEY_MSG_ID = "pindigest_msg_id"
+KEY_HASH = "pindigest_hash"
+KEY_REFRESH_TS = "pindigest_refreshed_at"
+
+PIN_BUTTON_TEXT = "🎲 Открыть каталог вакансий"
+
+
+def _link_base() -> str:
+    """Посты дайджеста живут в новом канале: t.me/<имя>/<msg_id>."""
+    return f"https://t.me/{NEW_POST_CHANNEL_NAME.lstrip('@')}"
+
+
+def _short(s: str, limit: int) -> str:
+    s = " ".join((s or "").split())
+    return s[: limit - 1].rstrip() + "…" if len(s) > limit else s
+
+
+def _msk_day(iso: str) -> str:
+    """posted_at из БД (ISO, UTC, 'T'- или ' '-формат) → 'дд.мм' по МСК.
+
+    Пустая строка, если даты нет — вакансия попадёт в безымянную группу.
+    """
+    s = (iso or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_MSK).strftime("%d.%m")
+
+
+def _day_label(day: str, today: datetime, yesterday: datetime) -> str:
+    """'15.12' → «Сегодня · 15.12» / «Вчера · 14.12» / просто «15.12»."""
+    if day == today.strftime("%d.%m"):
+        return f"Сегодня · {day}"
+    if day == yesterday.strftime("%d.%m"):
+        return f"Вчера · {day}"
+    return day
+
+
+def _item_line(i: int, r: dict) -> str:
+    """«N. [🔒] ссылка-на-пост — компания · зарплата».
+
+    Закрытые (mod_status='closed') — с 🔒 перед заголовком: пост в канале
+    уже с замочком, скрывать его из сводки было бы обманом. Удалённые в
+    recent_channel_posts не попадают вовсе. Ссылка — из jobs.post_link
+    («где лежит пост»): у публикаций до переезда канала ведёт в
+    @Gambleworkvac, после — в @gwvaki. Поста уже нет (chan_msg_id=0,
+    удалили) — заголовок без ссылки.
+    """
+    jid = int(r.get("job_id") or 0)
+    title = _short(clean_title(str(r.get("title") or "")) or f"Вакансия #{jid}",
+                   TITLE_MAX)
+    meta = " · ".join(x for x in (
+        _short(str(r.get("company") or "").strip(), META_MAX),
+        _short(str(r.get("salary") or "").strip(), META_MAX),
+    ) if x)
+    msg_id = int(r.get("chan_msg_id") or 0)
+    base = str(r.get("post_link") or "").strip() or _link_base()
+    lock = "🔒 " if str(r.get("mod_status") or "") == "closed" else ""
+    if msg_id:
+        line = f'{i}. {lock}<a href="{E(base)}/{msg_id}">{E(title)}</a>'
+    else:
+        line = f"{i}. {lock}{E(title)}"
+    if meta:
+        line += f" — <i>{E(meta)}</i>"
+    return line
+
+
+def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = None,
+                      max_items: int = 40) -> str:
+    """Текст закреплённого поста: заголовок → дни → вакансии → хвост.
+
+    rows — recent_channel_posts (свежие сверху, posted+closed); группируем
+    по дню МСК. Длина режется ПРИ сборке: бюджет на строки считаем от
+    лимита сообщения (4096) минус заголовок/хвост, сверх — хвост
+    «…и ещё N — в каталоге»; потолок max_items — отдельный.
+    """
+    now = now or datetime.now(_MSK)
+    head = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M"))
+    total = len(rows)
+    if not total:
+        return head + EMPTY_BODY + FOOTER
+
+    budget = 4096 - len(head) - len(FOOTER) - 80  # 80 — хвост «…и ещё N»
+    lines: list[str] = [head]
+    used = 0
+    shown = 0
+    cur_day: Optional[str] = None
+    for r in rows:
+        if shown >= max_items:
+            break
+        day = _msk_day(str(r.get("posted_at") or ""))
+        day_line = ""
+        if day != cur_day:
+            if day:
+                label = _day_label(day, now, now - timedelta(days=1))
+                day_line = f"\n📌 <b>{E(label)}</b>"
+            cur_day = day
+        item = _item_line(shown + 1, r)
+        add = len(day_line) + 1 + len(item)
+        if used + add > budget:
+            break
+        if day_line:
+            lines.append(day_line)
+        lines.append(item)
+        used += add
+        shown += 1
+
+    tail = f"\n…и ещё {total - shown} — в каталоге (кнопка ниже)" \
+        if total > shown else ""
+    return "\n".join(lines) + tail + FOOTER
+
+
+def pin_digest_keyboard(app_url: str) -> Optional[InlineKeyboardMarkup]:
+    """Кнопка под постом — в мини-апп. В каналах web_app-кнопок нет
+    (private chats only), поэтому URL-кнопка: открывает каталог в
+    браузере Telegram. Пусто/не-https app_url — без кнопки."""
+    url = (app_url or "").strip()
+    if not url.startswith("https://"):
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=PIN_BUTTON_TEXT, url=url),
+    ]])
+
+
+def _content_hash(text: str, app_url: str) -> str:
+    """Хеш «текст+кнопка»: пост правится и при смене ссылки мини-аппа."""
+    return hashlib.sha256(f"{text}|{app_url}".encode()).hexdigest()
+
+
+async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
+    """Синхронизировать закреплённый пост с окном последних N дней.
+
+    True — пост актуален (создан/отредактирован или совпал хеш). False —
+    выключено (PIN_DIGEST_CHANNEL пуст) или канал недоступен; оба случая
+    НЕ трогают остальной конвейер (витрина, не критический путь).
+    """
+    chan = (getattr(cfg, "pin_digest_channel", "") or "").strip()
+    if not chan:
+        return False
+    days = max(1, int(getattr(cfg, "pin_digest_days", 5) or 5))
+    max_items = max(1, int(getattr(cfg, "pin_digest_max_items", 40) or 40))
+    app_url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
+
+    rows = db.recent_channel_posts(days=days)
+    text = render_pin_digest(rows, days=days, max_items=max_items)
+    markup = pin_digest_keyboard(app_url)
+    digest = _content_hash(text, app_url)
+    if db.get_setting(KEY_HASH, "") == digest:
+        return True  # содержимое не менялось — edit не нужен
+
+    msg_id = 0
+    raw = (db.get_setting(KEY_MSG_ID, "") or "").strip()
+    if raw.lstrip("-").isdigit():
+        msg_id = int(raw)
+    if msg_id:
+        try:
+            await bot.edit_message_text(
+                text, chat_id=chan, message_id=msg_id,
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            db.set_setting(KEY_HASH, digest)
+            log.info("Закреплённый дайджест обновлён (пост %s): %d вакансий",
+                     msg_id, len(rows))
+            return True
+        except Exception as e:  # noqa: BLE001 — пост мог быть удалён руками
+            log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
+                        msg_id, e)
+
+    # создание нового поста (первый запуск / прежний удалён владельцем)
+    try:
+        m: Message = await bot.send_message(
+            chan, text, parse_mode="HTML",
+            disable_web_page_preview=True, disable_notification=True,
+            reply_markup=markup,
+        )
+        db.set_setting(KEY_MSG_ID, str(m.message_id))
+        db.set_setting(KEY_HASH, digest)
+        try:
+            await bot.pin_chat_message(chan, m.message_id,
+                                       disable_notification=True)
+        except Exception as e:  # noqa: BLE001 — закреп не критичен
+            log.warning("Не удалось закрепить дайджест-пост: %s", e)
+        log.info("Закреплённый дайджест создан в %s (пост %s): %d вакансий",
+                 chan, m.message_id, len(rows))
+        return True
+    except Exception as e:  # noqa: BLE001 — прав нет: молча ждём
+        log.warning("Дайджест-пост в %s не создан (права?): %s", chan, e)
+        return False

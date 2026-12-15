@@ -74,7 +74,14 @@ def _best_contact(v: Vacancy) -> Optional[dict]:
 def _job_card(row: dict, v: Vacancy, channel: str) -> dict:
     """Карточка для jobs.json: плоский словарь, удобный для JS мини-аппа."""
     msg_id = int(row.get("chan_msg_id") or 0)
-    post_url = f"https://t.me/{channel}/{msg_id}" if msg_id else ""
+    # пост вакансии мог выйти в ДРУГОЙ канал (публикации до переезда
+    # 15.12 жили в @Gambleworkvac) — базу ссылки берём из jobs.post_link,
+    # «текущий канал» — только фолбэк: иначе ссылки старых постов били
+    # в несуществующие сообщения нового канала
+    base = (str(row.get("post_link") or "").strip()).rstrip("/")
+    if not base:
+        base = f"https://t.me/{channel}"
+    post_url = f"{base}/{msg_id}" if msg_id else ""
     contact = _best_contact(v)
     description = (v.description or "").strip()
     if len(description) > MAX_DESCRIPTION_CHARS:

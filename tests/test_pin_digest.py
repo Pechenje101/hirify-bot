@@ -1,0 +1,235 @@
+"""Закреплённый пост-дайджест прежнего канала (@Gambleworkvac).
+
+Ядро без сети (как test_gwvaki_site): рендер окна N дней (группировка по
+дням МСК, ссылки на посты нового канала, 🔒 у закрытых, потолок и лимит
+4096), клавиатура-кнопка на мини-апп и флоу refresh на фейк-боте
+(создать+закреп → хеш без правки → edit при изменении → пересоздание,
+когда прежний пост удалён руками; выключено пустым env).
+"""
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.config import Config  # noqa: E402
+from app.db import Database  # noqa: E402
+from app.parsing import vacancy_to_payload  # noqa: E402
+from app.pin_digest import (  # noqa: E402
+    KEY_HASH, KEY_MSG_ID, pin_digest_keyboard, refresh_pin_digest,
+    render_pin_digest,
+)
+from app.textparse import parse_vacancy_text  # noqa: E402
+
+APP_URL = "https://pechenje101.github.io/gwvaki-jobs/"
+
+
+class FakeBot:
+    """Минимум Bot API для refresh: send/edit/pin (+ флаг «пост удалён»)."""
+
+    def __init__(self):
+        self.sent = []          # (chat_id, text)
+        self.edits = []         # (chat_id, message_id, text)
+        self.pins = []          # (chat_id, message_id)
+        self.next_id = 500
+        self.fail_edit = False
+
+    async def send_message(self, chat_id, text, **kw):
+        self.next_id += 1
+        self.sent.append((chat_id, text))
+        return SimpleNamespace(message_id=self.next_id)
+
+    async def edit_message_text(self, text, chat_id, message_id, **kw):
+        if self.fail_edit:
+            raise RuntimeError("message to edit not found")
+        self.edits.append((chat_id, message_id, text))
+
+    async def pin_chat_message(self, chat_id, message_id, **kw):
+        self.pins.append((chat_id, message_id))
+
+
+def _mk_db():
+    tmp = tempfile.mkdtemp()
+    return Database(str(Path(tmp) / "t.db")), tmp
+
+
+def _job(db, jid, title, company="BetCorp", salary="$3–5k"):
+    v = parse_vacancy_text(f"{title} | {company}, {salary} remote, iGaming\n"
+                           "Обязанности: закуп трафика.\nПисать: @hr_user")
+    v.job_id = jid
+    db.add_job(jid, f"slug{jid}", f"https://hirify.me/jobs/slug{jid}",
+               title=v.title, company=company, salary=v.salary)
+    db.save_moderation(jid, vacancy_to_payload(v))
+
+
+def _posted(db, jid, msg_id, status="posted", days_ago=0):
+    db.mark_posted(jid, msg_id)
+    if status != "posted":
+        db.conn.execute("UPDATE jobs SET mod_status=? WHERE job_id=?",
+                        (status, jid))
+        db.conn.commit()
+    if days_ago:
+        db.conn.execute(
+            "UPDATE jobs SET posted_at=datetime('now', ?) WHERE job_id=?",
+            (f"-{days_ago} day", jid))
+        db.conn.commit()
+
+
+def CFG():
+    return Config(pin_digest_channel="-100123", pin_digest_days=5,
+                  gwvaki_app_url=APP_URL)
+
+
+def test_render_groups_days_and_links():
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _job(db, 2, "Affiliate Manager")
+    _posted(db, 1, 11, days_ago=1)   # вчера
+    _posted(db, 2, 22)               # сегодня
+    rows = db.recent_channel_posts(days=5)
+    html = render_pin_digest(rows, days=5)
+    assert html.count("📌") == 2                      # две группы дней
+    assert "Сегодня" in html and "Вчера" in html
+    assert 'href="https://t.me/gwvaki/22"' in html    # ссылки на посты
+    assert 'href="https://t.me/gwvaki/11"' in html
+    assert "1." in html and "2." in html              # нумерация сквозная
+    assert "BetCorp" in html and "$3–5k" in html      # мета «компания · зп»
+    assert "за последние 5 дн" in html
+    assert len(html) < 4096
+
+
+def test_render_closed_locked_empty():
+    db, _ = _mk_db()
+    _job(db, 1, "Data Analyst")
+    _posted(db, 1, 33, status="closed")
+    html = render_pin_digest(db.recent_channel_posts(days=5), days=5)
+    assert "🔒" in html                                # закрытая — с замком
+    assert render_pin_digest([], days=5).count("Пока пусто") == 1
+
+
+def test_render_cap_and_length():
+    """Потолок 40 + лимит длины: длинные заголовки не рвут пост."""
+    db, _ = _mk_db()
+    for i in range(60):
+        _job(db, i, f"Very Long Vacancy Title Number {i} " + "x" * 150)
+        _posted(db, i, 1000 + i)
+    html = render_pin_digest(db.recent_channel_posts(days=5), days=5,
+                             max_items=40)
+    assert len(html) < 4096, "пост обязан влезать в лимит Telegram"
+    assert "…и ещё" in html                           # честный хвост
+    assert html.count("href=") >= 10                  # строки вакансий есть
+
+
+def test_keyboard_button():
+    kb = pin_digest_keyboard(APP_URL)
+    assert kb and kb.inline_keyboard[0][0].url == APP_URL
+    assert kb.inline_keyboard[0][0].text              # кнопка с подписью
+    assert pin_digest_keyboard("http://nossl") is None
+    assert pin_digest_keyboard("") is None
+
+
+def test_refresh_flow_create_edit_recreate():
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot, cfg = FakeBot(), CFG()
+
+    # 1) первый спринт: создать + закрепить, msg_id и хеш в настройках
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.sent) == 1 and bot.pins == [("-100123", 501)]
+    assert db.get_setting(KEY_MSG_ID, "") == "501"
+    assert db.get_setting(KEY_HASH, "")
+
+    # 2) без изменений: хеш совпал — ни edit, ни нового поста
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.sent) == 1 and not bot.edits
+
+    # 3) новая публикация: пост РЕДАКТИРУЕТСЯ, не дублируется
+    _job(db, 2, "Affiliate Manager")
+    _posted(db, 2, 22)
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.sent) == 1
+    assert len(bot.edits) == 1 and bot.edits[0][1] == 501
+    assert "t.me/gwvaki/22" in bot.edits[0][2]
+
+    # 4) пост удалили руками: edit падает → создаём заново и закрепляем
+    bot.fail_edit = True
+    _job(db, 3, "CRM Manager")
+    _posted(db, 3, 33)
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.sent) == 2 and bot.pins == [("-100123", 501),
+                                               ("-100123", 502)]
+    assert db.get_setting(KEY_MSG_ID, "") == "502"
+    assert "t.me/gwvaki/33" in bot.sent[1][1]
+
+
+def test_refresh_disabled_without_channel():
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot = FakeBot()
+    cfg = Config(pin_digest_channel="", gwvaki_app_url=APP_URL)
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is False
+    assert not bot.sent and not bot.edits
+
+
+def test_post_link_backfill():
+    """Переезд канала 15.12: посты ДО него — ссылки в @Gambleworkvac,
+    после — в @gwvaki (колонку размечаем при открытии старой базы)."""
+    import sqlite3
+    tmp = tempfile.mkdtemp()
+    path = str(Path(tmp) / "old.db")
+    raw = sqlite3.connect(path)
+    # «старая» база: схема эпохи до post_link — остальное добавит миграция
+    raw.executescript("""
+        CREATE TABLE jobs (
+            job_id INTEGER PRIMARY KEY, slug TEXT, url TEXT, title TEXT,
+            company TEXT, salary TEXT, tg_contacts TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+            sent_at TEXT, status TEXT NOT NULL DEFAULT 'new',
+            vacancy_id INTEGER, source TEXT NOT NULL DEFAULT '',
+            access_type TEXT,
+            mod_status TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '',
+            dedup_hash TEXT NOT NULL DEFAULT '', chan_msg_id INTEGER NOT NULL DEFAULT 0,
+            posted_at TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+    """)
+    rows = [
+        (1, "Old Job", "C1", "posted", "2026-12-14 15:50", 240),
+        (2, "New Job", "C2", "posted", "2026-12-16 10:00", 6),
+        (3, "No Post", "C3", "closed", "2026-12-15 13:15", 0),
+    ]
+    raw.executemany(
+        "INSERT INTO jobs (job_id, title, company, mod_status, posted_at,"
+        " chan_msg_id, first_seen) VALUES (?,?,?,?,?,?, '2026-12-14 00:00')",
+        rows)
+    raw.commit()
+    raw.close()
+
+    db = Database(path)  # открытие прогоняет миграции + бэкфилл post_link
+    def post_link(jid):
+        return db.conn.execute("SELECT post_link FROM jobs WHERE job_id=?",
+                               (jid,)).fetchone()[0]
+    assert post_link(1) == "https://t.me/Gambleworkvac"
+    assert post_link(2) == "https://t.me/gwvaki"
+    assert post_link(3) == ""  # поста нет — базы ссылки не нужно
+
+
+def test_render_uses_post_link_and_skips_linkless():
+    db, _ = _mk_db()
+    _job(db, 1, "Old Channel Job")
+    _job(db, 2, "New Channel Job")
+    _job(db, 3, "Deleted Post Job")
+    _posted(db, 1, 240, days_ago=2)
+    _posted(db, 2, 7)
+    _posted(db, 3, 0)
+    db.conn.execute("UPDATE jobs SET post_link='https://t.me/Gambleworkvac'"
+                    " WHERE job_id=1")
+    db.conn.commit()
+    html = render_pin_digest(db.recent_channel_posts(days=5), days=5)
+    assert 'href="https://t.me/Gambleworkvac/240"' in html   # пост в старом
+    assert 'href="https://t.me/gwvaki/7"' in html            # пост в новом
+    assert "Deleted Post Job" in html
+    assert "https://t.me/gwvaki/0" not in html                # без поста — без ссылки

@@ -175,6 +175,25 @@ class Database:
             ):
                 if name not in cols:
                     self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+            # миграция старых баз (15.12): переезд канала публикаций
+            # @Gambleworkvac → @gwvaki. post_link — база ссылки «где лежит
+            # пост» (https://t.me/<имя>): пишется при публикации; у постов
+            # ДО переезда ведёт в старый канал (они там и остались), после —
+            # в новый. Разметку истории делаем одной командой по времени
+            # переезда: первый пост @gwvaki — 15.12 20:53 UTC, раньше —
+            # публикации в @Gambleworkvac. Без колонки ссылки дайджеста и
+            # витрины строились на «текущий канал» и у старых постов били
+            # в несуществующие сообщения.
+            if "post_link" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN post_link TEXT NOT NULL DEFAULT ''")
+                self.conn.execute(
+                    "UPDATE jobs SET post_link='https://t.me/Gambleworkvac'"
+                    " WHERE post_link='' AND chan_msg_id>0 AND posted_at!=''"
+                    " AND datetime(posted_at) < '2026-12-15 20:53'")
+                self.conn.execute(
+                    "UPDATE jobs SET post_link='https://t.me/gwvaki'"
+                    " WHERE post_link='' AND chan_msg_id>0 AND posted_at!=''")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(dedup_hash)"
             )
@@ -544,14 +563,17 @@ class Database:
             )
             self.conn.commit()
 
-    def mark_posted(self, job_id: int, chan_msg_id: int = 0) -> None:
-        """Пост в канале вышел: время + id поста (закрыть вакансию, удалить пост,
-        ссылки в вечернем дайджесте)."""
+    def mark_posted(self, job_id: int, chan_msg_id: int = 0,
+                    post_link: str = "") -> None:
+        """Пост в канале вышел: время + id поста + база ссылок на пост
+        («где лежит»: https://t.me/<имя> — закрывать/удалять пост, собирать
+        ссылки в дайджестах и витрине). Пусто post_link — канал не
+        разрезолвился, рендеры подставят текущий канал (лучшая догадка)."""
         with _LOCK:
             self.conn.execute(
-                "UPDATE jobs SET mod_status='posted', posted_at=?, chan_msg_id=?"
-                " WHERE job_id=?",
-                (_now(), chan_msg_id, job_id),
+                "UPDATE jobs SET mod_status='posted', posted_at=?,"
+                " chan_msg_id=?, post_link=? WHERE job_id=?",
+                (_now(), chan_msg_id, post_link, job_id),
             )
             self.conn.commit()
 
@@ -627,7 +649,7 @@ class Database:
         with _LOCK:
             rows = self.conn.execute(
                 "SELECT job_id, title, company, salary, mod_status, posted_at,"
-                " chan_msg_id, source, payload FROM jobs"
+                " chan_msg_id, post_link, source, payload FROM jobs"
                 " WHERE mod_status IN ('posted','closed')"
                 " AND posted_at != ''"
                 " AND datetime(posted_at) >= datetime('now', ?)"

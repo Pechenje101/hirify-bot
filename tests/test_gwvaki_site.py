@@ -145,6 +145,23 @@ def test_payload_carries_sources():
     assert payload2["sources"]["tg_channels"] == []
 
 
+def test_card_post_url_uses_post_link():
+    """Публикации до переезда канала (15.12) лежат в @Gambleworkvac:
+    post_url карточки обязан вести туда (jobs.post_link), а не в текущий
+    @gwvaki — иначе ссылка бьёт в несуществующее сообщение."""
+    db, _ = _mk_db()
+    _posted(db, 101, 240)
+    db.mark_posted(101, 240, post_link="https://t.me/Gambleworkvac")
+    (card,) = build_jobs(db)
+    assert card["post_url"] == "https://t.me/Gambleworkvac/240"
+    # свежая публикация — база нового канала
+    db.mark_posted(101, 7, post_link="https://t.me/gwvaki")
+    assert build_jobs(db)[0]["post_url"] == "https://t.me/gwvaki/7"
+    # база не записана — честный фолбэк на текущий канал
+    db.mark_posted(101, 9)
+    assert build_jobs(db)[0]["post_url"] == "https://t.me/gwvaki/9"
+
+
 def test_push_via_contents_api(monkeypatch):
     """PUT с sha из GET; 409 (sha устарел) → перечитать и повторить."""
     db, _ = _mk_db()

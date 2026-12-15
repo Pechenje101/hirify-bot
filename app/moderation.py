@@ -118,6 +118,23 @@ NEW_POST_CHANNEL_NAME = "@gwvaki"  # «GW | Вакансии» — новый к
 POST_CHANNEL_MIGRATION_KEY = "post_channel_gwvaki_migrated"
 
 
+async def post_link_base(bot, chat_id: int) -> str:
+    """База ссылок на посты канала: у публичного — t.me/<имя>, у
+    приватного — t.me/c/<внутренний id> (открывается у подписчиков).
+    Пишется в jobs.post_link при публикации — дайджесты и витрина тогда
+    ведут в ПРАВИЛЬНЫЙ канал даже после переезда привязки."""
+    try:
+        chat = await bot.get_chat(chat_id)
+        if getattr(chat, "username", None):
+            return f"https://t.me/{chat.username}"
+    except Exception as e:  # noqa: BLE001 — ссылки уйдут через t.me/c/…
+        log.warning("get_chat(%s) не прошёл: ссылки постов через t.me/c/…: %s",
+                    chat_id, e)
+    s = str(chat_id)
+    inner = s[4:] if s.startswith("-100") else s.lstrip("-")
+    return f"https://t.me/c/{inner}"
+
+
 async def migrate_post_channel(cfg, db, bot, sender) -> None:
     """Разовый перенос привязки канала публикаций на @gwvaki.
 
@@ -400,7 +417,8 @@ async def publish_job(job_id: int, services) -> str:
     except Exception as e:  # noqa: BLE001 — бот не админ / флад / сеть
         log.warning("Публикация job %s в канал %s не прошла: %s", job_id, target, e)
         return "fail"
-    db.mark_posted(job_id, msg_id)
+    db.mark_posted(job_id, msg_id,
+                   post_link=await post_link_base(services.sender.bot, target))
     return "ok"
 
 

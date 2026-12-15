@@ -522,6 +522,27 @@ class Config:
     # Час (МСК) воскресной недельной аналитики владельцу (посты/отклики/топ).
     # 0 = только по команде /week.
     week_report_hour: int = field(default_factory=lambda: _get_int("WEEK_REPORT_HOUR", 20))
+    # ============ Закреплённый пост-дайджест в канале-витрине (15.12) ======
+    # Прежний канал публикаций (например @Gambleworkvac): лента вакансий уже
+    # живёт в новом канале, а здесь бот держит ОДИН закреплённый пост —
+    # живой дайджест «все публикации за последние N дней» со ссылками на
+    # посты нового канала. Новые вакансии дописываются, старше N дней —
+    # исчезают сами; внизу — кнопка-ссылка на мини-апп (gwvaki_app_url).
+    # Пусто (дефолт) — выключено: задают явно в env РАЗВЁРТЫВАНИЯ, потому что
+    # «прежний канал» знает только проект A (bot.yml = -1004316610491,
+    # @Gambleworkvac; у проекта X своего прежнего канала нет).
+    # Значение — @username или -100… (как POST_CHANNEL_ID).
+    pin_digest_channel: str = field(default_factory=lambda: os.getenv("PIN_DIGEST_CHANNEL", "").strip())
+    # Окно дайджеста, дней (владелец: «последние 5 дней»).
+    pin_digest_days: int = field(default_factory=lambda: _get_int("PIN_DIGEST_DAYS", 5))
+    # Потолок позиций в посте: лимит Telegram 4096 знаков, каждая строка
+    # ~80-100; сверх потолка — честный хвост «…и ещё N — в каталоге».
+    pin_digest_max_items: int = field(default_factory=lambda: _get_int("PIN_DIGEST_MAX_ITEMS", 40))
+    # Как часто монитор пробует обновить пост (снятие устаревших без новых
+    # публикаций): содержимое сравнивается хешем — реальная правка только
+    # при изменении. 30 мин = вакансия исчезает не позже чем через полчаса
+    # после 5-дневного юбилея.
+    pin_digest_refresh_min: int = field(default_factory=lambda: _get_int("PIN_DIGEST_REFRESH_MIN", 30))
     db_path: Path = field(default_factory=lambda: BASE_DIR / os.getenv("DB_PATH", "data/hirify_bot.db"))
     log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
     debug_dump_dir: Path = field(default_factory=lambda: BASE_DIR / "debug")

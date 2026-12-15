@@ -23,6 +23,7 @@ from app.hirify import HirifyClient
 from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
 from app.moderation import migrate_post_channel
+from app.pin_digest import refresh_pin_digest
 from app.propose_bot import start_propose_bot
 from app.sender import VacancySender
 from app.services import Services
@@ -132,6 +133,11 @@ async def run() -> None:
     # окно 7 дней (публикации между ранами и снявшиеся с окна вакансии),
     # дальше файл обновляют события публикаций (см. handlers/_mod_*).
     await push_jobs_json(cfg, db)
+
+    # Закреплённый пост-дайджест в прежнем канале (@Gambleworkvac): стартовый
+    # спринт тоже прожимает окно (устаревшие между ранами снимаются), дальше
+    # пост обновляют события публикаций и проходы монитора (reports).
+    await refresh_pin_digest(bot, cfg, db)
 
     # Бот-вход в мини-апп (@Gwvaki_bot): третий поллинг рядом с propose —
     # кнопку web_app владельцу и юзерам выдаёт он, конвейер не трогает.
