@@ -1,0 +1,26 @@
+name: probe-gwvaki
+
+# Dry-run переезда канала публикаций на @gwvaki (read-only): секреты в
+# лог не попадают, уведомления владельцу не шлются, БД правится только в
+# копии рана. Коммитов БД не делает и в paths-фильтр bot.yml не входит —
+# бот не перезапускает.
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+      - name: "Dry-run миграции канала публикаций"
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+        run: python scripts/diag_gwvaki.py
