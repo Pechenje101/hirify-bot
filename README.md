@@ -400,7 +400,7 @@ HIRIFY_FEEDS=remote,global,crypto        # по умолчанию: все тр�
 Настройка — в `.env` / окружении воркфлоу:
 
 ```
-TG_CHANNELS=cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto
+TG_CHANNELS=cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto,recrutico_hiring
 ```
 
 ## Чаты-источники (`GROUP_SOURCES`)
@@ -470,6 +470,13 @@ GROUP_WEB_PAUSE=0.6       # пауза между embed-запросами, се
 | `roi_hunters` | афф / трафик: медиабаеры, баеры, админы (LENKEP-стиль хэштегов) |
 | `fintech_work` | финтех / пейменты (сеть betting_job; микс общих вакансий — режет модерация) |
 | `workingincrypto` | крипто / web3 / финтех (EN+RU, лучший из сетки cryptoheadhunter) |
+| `recrutico_hiring` | RecrutiCo: iGaming / беттинг — продукт, маркетинг, поддержка (EN+RU, хэштеги-вертикали) |
+
+Проверено 15.12 (+1 канал): `recrutico_hiring` 20/20 постов прошли
+детектор вакансий (зонд `tools/probe_channels.py`: HTTP 200, 144 КБ,
+свежий пост id=111 от 10.12), тематика — iGaming/беттинг (Media Buyer
+In-App, ORM Specialist, Traffic Processing Manager). Добавлен решением
+владельца 15.12.
 
 Проверено 25.11 (+4 канала): `gambling_vacancy` 19/20 постов-вакансий с
 контактом (посты день в день), `roi_hunters` 14/20, `workingincrypto`
