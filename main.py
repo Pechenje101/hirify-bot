@@ -17,6 +17,8 @@ from aiogram.types import BotCommand
 from app import handlers
 from app.config import load_config
 from app.db import Database
+from app.gwvaki_bot import start_gwvaki_bot
+from app.gwvaki_site import push_jobs_json
 from app.hirify import HirifyClient
 from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
@@ -126,6 +128,15 @@ async def run() -> None:
     # уже в новый канал. Условия и повторы — migrate_post_channel.
     await migrate_post_channel(cfg, db, bot, sender)
 
+    # Витрина Gwaki Jobs (мини-апп): стартовый экспорт jobs.json прожимает
+    # окно 7 дней (публикации между ранами и снявшиеся с окна вакансии),
+    # дальше файл обновляют события публикаций (см. handlers/_mod_*).
+    await push_jobs_json(cfg, db)
+
+    # Бот-вход в мини-апп (@Gwvaki_bot): третий поллинг рядом с propose —
+    # кнопку web_app владельцу и юзерам выдаёт он, конвейер не трогает.
+    gwvaki_task = await start_gwvaki_bot(cfg)
+
     # фоновый мониторинг + приём команд
     monitor_task = asyncio.create_task(monitor.run_forever())
     # старт-строка режима (rest/cookie, ключ, деградация — одной строкой)
@@ -164,6 +175,8 @@ async def run() -> None:
         monitor_task.cancel()
         if propose_task is not None:
             propose_task.cancel()  # поллинг propose-бота умирает вместе с раном
+        if gwvaki_task is not None:
+            gwvaki_task.cancel()  # поллинг бота мини-аппа — туда же
         try:
             await monitor_task  # даём фоновому циклу корректно завершиться
         except asyncio.CancelledError:

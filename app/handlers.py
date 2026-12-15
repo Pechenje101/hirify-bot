@@ -21,6 +21,7 @@ from .digest import (
     DIGEST_CANDIDATES, DIGEST_DEFAULT, DIGEST_MAX,
     render_digest, selection_keyboard, selection_text, sessions, suggest,
 )
+from .gwvaki_site import push_jobs_json
 from .hirify import HirifyAutomationError, HirifyRestrictedError
 from .hirify_rest import HirifyApiError, HirifyAuthError, HirifyQuotaError
 from .moderation import (
@@ -922,6 +923,9 @@ async def _mod_publish(cb: CallbackQuery, job_id: int, services: Services) -> No
             note = f"✅ Опубликовано в канал\n<b>{title}</b>"
             if int(job.get("chan_msg_id") or 0):
                 note += f"\nПост №{job['chan_msg_id']}"
+            # витрина мини-аппа: jobs.json уходит на GitHub Pages; фон, чтобы
+            # не задерживать ответ кнопки (исход — в лог, см. gwvaki_site)
+            asyncio.create_task(push_jobs_json(services.cfg, services.db))
         else:
             note = f"☑️ Уже опубликована\n<b>{title}</b>"
         # панель управления постом (закрыть/удалить) — только для живого поста
@@ -946,6 +950,8 @@ async def _mod_close(cb: CallbackQuery, job_id: int, services: Services) -> None
         await _mod_done(cb, "🔒 Вакансия закрыта\n<b>" +
                         html_mod.escape(str(job.get("title") or "вакансия")) + "</b>", services)
         await cb.answer("🔒 Закрыта — замочек в посте, кнопки сняты")
+        # витрина: в карточке появится плашка «закрыта»
+        asyncio.create_task(push_jobs_json(services.cfg, services.db))
     elif out == "already":
         await cb.answer("Уже закрыта/решена")
     else:
@@ -960,6 +966,8 @@ async def _mod_delete(cb: CallbackQuery, job_id: int, services: Services) -> Non
         await _mod_done(cb, "🗑 Пост удалён из канала\n<b>" +
                         html_mod.escape(str(job.get("title") or "вакансия")) + "</b>", services)
         await cb.answer("🗑 Пост удалён")
+        # витрина: удалённые посты из каталога исчезают
+        asyncio.create_task(push_jobs_json(services.cfg, services.db))
     elif out == "already":
         await cb.answer("Поста уже нет")
     else:

@@ -616,6 +616,26 @@ class Database:
                 "closed": d.get("closed", 0), "deleted": d.get("deleted", 0),
                 "rejected": d.get("no", 0)}
 
+    def recent_channel_posts(self, days: int = 7) -> list[dict]:
+        """Публикации канала за последние N дней — витрина мини-аппа
+        (app/gwvaki_site): свежие сверху, вместе с payload и chan_msg_id
+        (ссылка на пост t.me/<канал>/<id>). Удалённые посты НЕ входят
+        ('deleted'), закрытые — входят (в витрине помечаются).
+        posted_at — T-формат ISO, datetime('now') — с пробелом: строгое
+        сравнение строк врало (день 'T16:41' > ' 22:39'), поэтому сравниваем
+        нормализованно: datetime(posted_at) >= datetime('now', ?)."""
+        with _LOCK:
+            rows = self.conn.execute(
+                "SELECT job_id, title, company, salary, mod_status, posted_at,"
+                " chan_msg_id, source, payload FROM jobs"
+                " WHERE mod_status IN ('posted','closed')"
+                " AND posted_at != ''"
+                " AND datetime(posted_at) >= datetime('now', ?)"
+                " ORDER BY posted_at DESC",
+                (f"-{days} day",),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def stats(self) -> dict:
         with _LOCK:
             rows = self.conn.execute(

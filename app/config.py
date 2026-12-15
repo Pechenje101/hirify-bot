@@ -498,6 +498,21 @@ class Config:
     # ИЗ ОСНОВНОГО бота. Пусто — предложку принимает сам основной бот
     # (прежнее поведение). Совпадение с BOT_TOKEN отклоняется (409 Conflict).
     propose_bot_token: str = field(default_factory=lambda: os.getenv("PROPOSE_BOT_TOKEN", "").strip())
+    # ============ Мини-апп Gwaki Jobs (витрина публикаций, 15.12) ============
+    # Пользовательский бот @Gwvaki_bot: выдаёт кнопку-запуск мини-аппа на
+    # /start и держит web_app-кнопку в меню (☰). Живёт в том же процессе,
+    # как и propose-бот: поллинг отдельный, конвейер не трогает вовсе.
+    # Токен — ТОЛЬКО в секретах (репо публичный!): GWVAKI_APP_TOKEN в bot.yml.
+    # Пусто/бит/совпадает с BOT_TOKEN — бот не стартует, остальное живёт.
+    gwvaki_app_token: str = field(default_factory=lambda: os.getenv("GWVAKI_APP_TOKEN", "").strip())
+    # URL мини-аппа (GitHub Pages репо gwvaki-jobs): https-ссылка для
+    # web_app-кнопок (Telegram требует https; github.io подходит).
+    gwvaki_app_url: str = field(default_factory=lambda: os.getenv("GWVAKI_APP_URL", "").strip())
+    # Куда Contents API пишет jobs.json: 'owner/repo' и PAT с правом push.
+    # PAT — из секрета PAT_TOKEN (сеть в бою: репо-токен не пушит чужие
+    # репо). Пусто GWVAKI_JOBS_TOKEN = витрина молча выключена (локально).
+    gwvaki_jobs_repo: str = field(default_factory=lambda: os.getenv("GWVAKI_JOBS_REPO", "Pechenje101/gwvaki-jobs").strip())
+    gwvaki_jobs_token: str = field(default_factory=lambda: os.getenv("GWVAKI_JOBS_TOKEN", "").strip())
     # Час (МСК) вечернего дайджеста канала — сводка постов дня одним
     # сообщением. 20:00 — решение владельца 02.12 (было 21:00). Состав —
     # ПОЛНЫЙ календарный день; посты, опубликованные позже 20:00 тем же

@@ -81,6 +81,19 @@ jobs:
           # рекрутеры шлют вакансии на модерацию. Живёт в том же процессе
           # (одна БД, один конвейер); пусто — предложку принимает основной бот.
           PROPOSE_BOT_TOKEN: ${{ secrets.PROPOSE_BOT_TOKEN }}
+          # ── Gwaki Jobs: мини-апп + пользовательский бот (15.12) ──────────
+          # @Gwvaki_bot: вход в мини-апп (кнопка web_app на /start и в ☰).
+          # Токен ТОЛЬКО в секретах — репо публичный! Пусто = бот не стартует,
+          # сайт при этом живёт на GitHub Pages сам по себе.
+          GWVAKI_APP_TOKEN: ${{ secrets.GWVAKI_APP_TOKEN }}
+          # URL мини-аппа (репо gwvaki-jobs, деплой pages.yml): web_app-кнопки
+          # Telegram требуют https — github.io подходит.
+          GWVAKI_APP_URL: 'https://pechenje101.github.io/gwvaki-jobs/'
+          # Экспорт jobs.json (витрина публикаций @gwvaki за 7 дней) через
+          # Contents API в Pechenje101/gwvaki-jobs. PAT — секрет PAT_TOKEN:
+          # GITHUB_TOKEN рана не пушит чужие репо. Пусто = витрина выключена.
+          GWVAKI_JOBS_REPO: 'Pechenje101/gwvaki-jobs'
+          GWVAKI_JOBS_TOKEN: ${{ secrets.PAT_TOKEN }}
           # ── hirify: официальный REST/Agent API (миграция с cookie) ──────
           # Ключ агента (https://hirify.me/mcp-api, входит в Hirify Plus).
           # ТОЛЬКО в секретах репозитория (секрет HIRIFY_AGENT_KEY), никогда
