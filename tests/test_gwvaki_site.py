@@ -17,6 +17,7 @@ from app.config import Config  # noqa: E402
 from app.db import Database  # noqa: E402
 from app.gwvaki_site import (  # noqa: E402
     DAYS_WINDOW, _best_contact, build_jobs, jobs_payload, push_jobs_json,
+    sources_payload,
 )
 from app.parsing import vacancy_to_payload  # noqa: E402
 from app.textparse import parse_vacancy_text  # noqa: E402
@@ -107,6 +108,41 @@ def test_push_disabled_without_token():
     db, _ = _mk_db()
     cfg = Config(gwvaki_jobs_token="", gwvaki_jobs_repo="x/y")
     assert asyncio.run(push_jobs_json(cfg, db)) is False
+
+
+def test_sources_payload_from_cfg():
+    """sources — из env рана (cfg), а не из кода: добавили канал в
+    TG_CHANNELS → он в jobs.json и на витрине без правки HTML."""
+    cfg = Config(
+        tg_channels="cpa_people,betting_job,recrutico_hiring",
+        group_sources="@cyprusithr",
+        hirify_feeds="remote,global,crypto",
+    )
+    src = sources_payload(cfg)
+    assert src["tg_channels"] == ["cpa_people", "betting_job",
+                                  "recrutico_hiring"]
+    assert src["chats"] == ["cyprusithr"]
+    assert "Удалёнка" in " ".join(src["feeds"])  # подписи, не ключи
+
+
+def test_sources_payload_empty_cfg():
+    """cfg нет (локально/в тестах) → каналы/чаты пусты, а фиды откатываются
+    на дефолтные пресеты (parse_feeds так устроен: пусто = remote/global/crypto)."""
+    src = sources_payload(None)
+    assert src["tg_channels"] == [] and src["chats"] == []
+    assert "Удалёнка" in " ".join(src["feeds"])
+
+
+def test_payload_carries_sources():
+    db, _ = _mk_db()
+    cfg = Config(tg_channels="recrutico_hiring",
+                 hirify_feeds="none")
+    payload = jobs_payload(db, cfg=cfg)
+    assert payload["sources"]["tg_channels"] == ["recrutico_hiring"]
+    assert payload["sources"]["feeds"] == []  # hirify выключен — честно пусто
+    # без cfg — прежний контракт метаданных, sources просто пустые
+    payload2 = jobs_payload(db)
+    assert payload2["sources"]["tg_channels"] == []
 
 
 def test_push_via_contents_api(monkeypatch):

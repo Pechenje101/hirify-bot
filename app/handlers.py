@@ -155,6 +155,7 @@ async def cmd_start(message: Message, services: Services):
             contacts_note=(texts.CONTACTS_NOTE_REST
                            if services.cfg.hirify_source_mode == "rest"
                            else texts.CONTACTS_NOTE_COOKIE),
+            channels_note=texts.channels_note(services.cfg),
         ),
         parse_mode="HTML", disable_web_page_preview=True,
     )
@@ -176,7 +177,8 @@ async def cmd_help(message: Message, services: Services):
             else texts.SOURCE_STEP_COOKIE)
     await message.answer(
         texts.HELP.format(rhythm=texts.poll_rhythm(services.cfg.poll_minutes),
-                          source_step=step),
+                          source_step=step,
+                          channels=texts.channels_list(services.cfg)),
         parse_mode="HTML", disable_web_page_preview=True,
     )
 

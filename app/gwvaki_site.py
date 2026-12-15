@@ -26,6 +26,7 @@ from typing import Optional
 
 import httpx
 
+from .config import parse_feeds, parse_group_sources, parse_tg_channels
 from .db import Database
 from .moderation import NEW_POST_CHANNEL_NAME
 from .parsing import Vacancy, vacancy_from_payload
@@ -148,8 +149,30 @@ def _parse_dt(raw: str) -> Optional[datetime]:
     return dt
 
 
-def jobs_payload(db: Database, now: Optional[datetime] = None) -> dict:
-    """Полный jobs.json: метаданные + карточки."""
+def sources_payload(cfg) -> dict:
+    """Источники конвейера для мини-аппа: «откуда парсим вакансии».
+
+    Ровно то, чем живёт ЭТОТ ран: имена каналов/чатов/фидов берём из его
+    env (TG_CHANNELS/GROUP_SOURCES/HIRIFY_FEEDS через cfg), а не из README
+    или кода — мини-апп показывает фактический список на момент экспорта
+    (добавили канал в env → он сам появился на витрине, без правки HTML).
+    cfg=None → пустые списки (локальная разработка/тесты без окружения);
+    мини-апп при пустых списках показывает зашитый фолбэк.
+    """
+    raw_channels = (getattr(cfg, "tg_channels", "") or "").strip()
+    raw_groups = (getattr(cfg, "group_sources", "") or "").strip()
+    raw_feeds = (getattr(cfg, "hirify_feeds", "") or "").strip()
+    return {
+        "tg_channels": [f.channel for f in parse_tg_channels(raw_channels)],
+        "chats": [f.channel for f in parse_group_sources(raw_groups)],
+        # подписи фидов уже человеческие («🏠 Удалёнка»…) — их и показываем
+        "feeds": [f.label for f in parse_feeds(raw_feeds)],
+    }
+
+
+def jobs_payload(db: Database, now: Optional[datetime] = None,
+                 cfg: Optional[object] = None) -> dict:
+    """Полный jobs.json: метаданные, источники конвейера + карточки."""
     jobs = build_jobs(db, now=now)
     return {
         "channel": NEW_POST_CHANNEL_NAME,
@@ -157,6 +180,7 @@ def jobs_payload(db: Database, now: Optional[datetime] = None) -> dict:
         "generated_at": (now or _iso_now()).isoformat(),
         "window_days": DAYS_WINDOW,
         "count": len(jobs),
+        "sources": sources_payload(cfg),
         "jobs": jobs,
     }
 
@@ -172,7 +196,7 @@ async def push_jobs_json(cfg, db: Database) -> bool:
     repo = (getattr(cfg, "gwvaki_jobs_repo", "") or "").strip()
     if not token or not repo:
         return False
-    payload = jobs_payload(db)
+    payload = jobs_payload(db, cfg=cfg)
     content = base64.b64encode(
         json.dumps(payload, ensure_ascii=False, indent=1).encode()
     ).decode()

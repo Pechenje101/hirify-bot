@@ -1,5 +1,6 @@
 """Русские тексты бота (HTML для parse_mode=HTML)."""
 
+from .config import parse_group_sources, parse_tg_channels
 from .monitor import POLL_JITTER
 
 # Короткие названия видов карточек для сообщений (в кнопках — своя метка в handlers)
@@ -16,10 +17,65 @@ def poll_rhythm(poll_minutes: float) -> str:
     (теперь интервал настраивается env-ом, «ровно N минут» писать нельзя)."""
     return f"~{poll_minutes * POLL_JITTER[0]:.0f}–{poll_minutes * POLL_JITTER[1]:.0f}"
 
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    """Русское согласование: 1 канал, 2 канала, 5 каналов, 21 канал."""
+    if 10 < n % 100 < 20:
+        return many
+    if n % 10 == 1:
+        return one
+    if 2 <= n % 10 <= 4:
+        return few
+    return many
+
+
+def _tg_channel_names(cfg) -> list[str]:
+    """Имена каналов-источников из cfg (порядок env сохраняется)."""
+    raw = (getattr(cfg, "tg_channels", "") or "").strip()
+    return [f.channel for f in parse_tg_channels(raw)]
+
+
+def channels_line(cfg) -> str:
+    """«N ТГ-каналов (от @first до @last)» — для предложки.
+
+    Динамически из env рана: добавили канал в TG_CHANNELS — текст сам
+    обновился, без правки кода. Пусто — честное «только hirify.me».
+    """
+    names = _tg_channel_names(cfg)
+    if not names:
+        return "сейчас — только hirify.me"
+    span = (f"от @{names[0]} до @{names[-1]}" if len(names) > 1
+            else f"@{names[0]}")
+    n = len(names)
+    return f"{n} {_plural(n, 'ТГ-канал', 'ТГ-канала', 'ТГ-каналов')} ({span})"
+
+
+def channels_note(cfg) -> str:
+    """Компактная строка для /start основного бота: сколько каналов + /help."""
+    names = _tg_channel_names(cfg)
+    if not names:
+        return "Публичные ТГ-каналы с вакансиями пока не подключены."
+    return f"А ещё — за {channels_line(cfg)}; полный список — /help."
+
+
+def channels_list(cfg) -> str:
+    """Полный список источников для /help: каналы и чаты отдельными строками."""
+    names = _tg_channel_names(cfg)
+    groups = [f.channel for f in parse_group_sources(
+        (getattr(cfg, "group_sources", "") or "").strip())]
+    parts = []
+    if names:
+        parts.append("ТГ-каналы (" + str(len(names)) + "): "
+                     + ", ".join("@" + n for n in names))
+    if groups:
+        parts.append("чаты: " + ", ".join("@" + g for g in groups))
+    return "\n".join(parts) if parts else "пока не подключены"
+
 WELCOME = (
     "👋 Привет! Я слежу за вакансиями на <b>hirify.me</b> — в разделах «Удалёнка», "
     "«Глобальная удалёнка» и «Crypto & Web3» — и присылаю только те, "
-    "в которых есть <b>прямой Telegram-контакт рекрутера</b>.\n\n"
+    "в которых есть <b>прямой Telegram-контакт рекрутера</b>.\n"
+    "{channels_note}\n\n"
     "⚡ Как я работаю:\n"
     "1. Проверяю фиды hirify.me раз в {rhythm} мин (ритм плавает — человеческий, "
     "а не метроном; ночью, 01:00–07:00 МСК, — втрое реже, как спящий человек), "
@@ -79,7 +135,9 @@ HELP = (
     "Помимо hirify.me бот следит за публичными ТГ-каналами с вакансиями\n"
     "(список — <code>TG_CHANNELS</code>): посты читаются анонимно через\n"
     "веб-превью t.me/s/&lt;имя&gt;, детектор распознаёт в них вакансии и собирает\n"
-    "те же карточки. Каждый канал — отдельный «раздел» в ⚙️ /settings.\n\n"
+    "те же карточки. Сейчас подключены:\n{channels}\n"
+    "Каждый канал — отдельный «раздел» в ⚙️ /settings: новый появляется там\n"
+    "сразу после добавления в env.\n\n"
     "<b>Публикация в свой канал (модерация)</b>\n"
     "/setchannel &lt;@имя&gt; — канал, куда «✅ Опубликовать» постит карточку\n"
     "нативным постом (бот должен быть админом канала). Бот, уже добавленный\n"
@@ -200,7 +258,9 @@ PROPOSE_START = (
     " <code>.txt</code>/<code>.md</code> — я соберу карточку и передам её"
     " владельцу канала на модерацию, а вам придёт ответ.\n\n"
     "Лучше сразу указать: должность, компанию, зарплату, локацию/удалёнку,"
-    " кратко о задачах и Telegram-контакт для откликов."
+    " кратко о задачах и Telegram-контакт для откликов.\n\n"
+    "Вакансии в конвейер попадают из hirify.me и публичных ТГ-каналов"
+    " ({channels_line}); после модерации лучшие публикуются в канале."
 )
 
 PROPOSE_HINT = (

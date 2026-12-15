@@ -98,17 +98,21 @@ _PROPOSE_OUTCOMES = {
 
 
 @router.message(CommandStart())
-async def propose_start(message: Message):
+async def propose_start(message: Message, services: Services):
     """/start: подсказка про приём вакансий. Подписку НЕ оформляем —
     рассылка живёт у основного бота; propose-бот только принимает."""
-    await message.answer(texts.PROPOSE_START, parse_mode="HTML",
-                         disable_web_page_preview=True)
+    await message.answer(
+        texts.PROPOSE_START.format(
+            channels_line=texts.channels_line(services.cfg)),
+        parse_mode="HTML", disable_web_page_preview=True)
 
 
 @router.message(Command("help"))
-async def propose_help(message: Message):
-    await message.answer(texts.PROPOSE_START, parse_mode="HTML",
-                         disable_web_page_preview=True)
+async def propose_help(message: Message, services: Services):
+    await message.answer(
+        texts.PROPOSE_START.format(
+            channels_line=texts.channels_line(services.cfg)),
+        parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _process_proposal(message: Message, raw: str, services: Services) -> None:
