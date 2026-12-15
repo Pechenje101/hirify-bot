@@ -56,9 +56,11 @@ async def main() -> None:
 
         bound = (db.get_setting("post_channel_id") or "").strip()
         marker = db.get_setting(POST_CHANNEL_MIGRATION_KEY)
-        old = await bot.get_chat(OLD_POST_CHANNEL_ID)
-        print(f"3) БД checkout: post_channel_id={bound} "
-              f"(= @${(old.username or '').lower()} '{old.title}'), "
+        bound_as = ""
+        if bound == str(OLD_POST_CHANNEL_ID):
+            old = await bot.get_chat(OLD_POST_CHANNEL_ID)
+            bound_as = f" (= @{(old.username or '').lower()} '{old.title}')"
+        print(f"3) БД checkout: post_channel_id={bound}{bound_as}, "
               f"маркер миграции={marker or 'нет'}")
 
         await migrate_post_channel(cfg, db, bot, sender)
