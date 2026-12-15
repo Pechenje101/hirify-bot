@@ -15,8 +15,9 @@ from app.db import Database  # noqa: E402
 from app.monitor import Monitor  # noqa: E402
 from app.moderation import (  # noqa: E402
     auto_bind_channel, close_job, delete_post, manage_keyboard,
-    moderation_active, moderation_target, offer_manual_moderation,
-    panel_keyboard, panel_text, publish_job, queue_for_moderation,
+    migrate_post_channel, moderation_active, moderation_target,
+    offer_manual_moderation, panel_keyboard, panel_text, publish_job,
+    queue_for_moderation, OLD_POST_CHANNEL_ID, POST_CHANNEL_MIGRATION_KEY,
 )
 from app.parsing import vacancy_from_payload, vacancy_to_payload  # noqa: E402
 from app.services import Services  # noqa: E402
@@ -691,4 +692,145 @@ def test_publish_job_repairs_counter_title():
     assert fixed.title == "Требуется Head of Support"
     # повторная публикация не чинит заново (заголовок уже нормальный)
     assert repair_counter_title(fixed) is False
+    db.close()
+
+
+# ------------------------------------------------------- переезд канала
+
+class FakeChat:
+    def __init__(self, chat_id):
+        self.id = chat_id
+
+
+class FakeMe:
+    def __init__(self, user_id=777):
+        self.id = user_id
+
+
+class FakeMember:
+    def __init__(self, status="administrator", can_post=True):
+        self.status = status
+        self.can_post_messages = can_post
+
+
+class FakeBindBot:
+    """get_chat/get_me/get_chat_member без сети; сценарий задаётся флагами."""
+
+    def __init__(self, chat_id=-1006005639578, member=None, fail=False):
+        self.chat_id = chat_id
+        self.member = member or FakeMember()
+        self.fail = fail
+
+    async def get_chat(self, name):
+        if self.fail:
+            raise RuntimeError("chat not found")
+        return FakeChat(self.chat_id)
+
+    async def get_me(self):
+        return FakeMe()
+
+    async def get_chat_member(self, chat_id, user_id):
+        return self.member
+
+
+def test_migrate_post_channel_switches_channel():
+    """Прежняя привязка + бот может постить в @gwvaki → привязка переехала,
+    маркер поставлен, владелец уведомлён."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", str(OLD_POST_CHANNEL_ID))
+    cfg = make_cfg(post_channel_id=0)
+    sender = FakeSender()
+    bot = FakeBindBot(chat_id=-1006005639578)
+
+    asyncio.run(migrate_post_channel(cfg, db, bot, sender))
+
+    assert db.get_setting("post_channel_id") == "-1006005639578"
+    assert db.get_setting(POST_CHANNEL_MIGRATION_KEY) == "1"
+    assert moderation_target(cfg, db) == -1006005639578
+    assert len(sender.texts) == 1
+    chat, html, _ = sender.texts[0]
+    assert chat == ADMIN and "@gwvaki" in html and "/setchannel" in html
+    db.close()
+
+
+def test_migrate_post_channel_idempotent_after_marker():
+    """Повторный старт (маркер стоит) — ничего не делает, даже если в БД
+    снова прежний канал (владелец откатился /setchannel'ом сам)."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", str(OLD_POST_CHANNEL_ID))
+    db.set_setting(POST_CHANNEL_MIGRATION_KEY, "1")
+    cfg = make_cfg(post_channel_id=0)
+    sender = FakeSender()
+
+    asyncio.run(migrate_post_channel(cfg, db, FakeBindBot(), sender))
+
+    assert db.get_setting("post_channel_id") == str(OLD_POST_CHANNEL_ID)
+    assert sender.texts == []
+    db.close()
+
+
+def test_migrate_post_channel_skips_env_and_foreign_binding():
+    """Канал задан окружением (POST_CHANNEL_ID) или в БД не прежний канал —
+    не вмешиваемся: маркер не ставим, уведомлений нет."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", "-100111")
+    cfg_env = make_cfg(post_channel_id=-100999)
+    sender = FakeSender()
+    asyncio.run(migrate_post_channel(cfg_env, db, FakeBindBot(), sender))
+    assert db.get_setting("post_channel_id") == "-100111"
+    assert not db.get_setting(POST_CHANNEL_MIGRATION_KEY)
+    assert sender.texts == []
+    # не-пустая привязка, но не @Gambleworkvac
+    cfg = make_cfg(post_channel_id=0)
+    asyncio.run(migrate_post_channel(cfg, db, FakeBindBot(), sender))
+    assert db.get_setting("post_channel_id") == "-100111"
+    assert sender.texts == []
+    db.close()
+
+
+def test_migrate_post_channel_no_rights_keeps_old_channel():
+    """Бот без права постить (@gwvaki, статус member) — прежний канал
+    сохранён, маркера нет (повтор на следующем старте), владельцу алерт."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", str(OLD_POST_CHANNEL_ID))
+    cfg = make_cfg(post_channel_id=0)
+    sender = FakeSender()
+    bot = FakeBindBot(member=FakeMember(status="member", can_post=False))
+
+    asyncio.run(migrate_post_channel(cfg, db, bot, sender))
+
+    assert db.get_setting("post_channel_id") == str(OLD_POST_CHANNEL_ID)
+    assert not db.get_setting(POST_CHANNEL_MIGRATION_KEY)
+    assert len(sender.texts) == 1
+    assert "нет права" in sender.texts[0][1]
+    db.close()
+
+
+def test_migrate_post_channel_getchat_failure_is_soft():
+    """@gwvaki не резолвится (бот не добавлен/сеть) — тихо остаёмся на
+    прежнем канале, без алерта и маркера: повтор при следующем старте."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", str(OLD_POST_CHANNEL_ID))
+    cfg = make_cfg(post_channel_id=0)
+    sender = FakeSender()
+
+    asyncio.run(migrate_post_channel(cfg, db, FakeBindBot(fail=True), sender))
+
+    assert db.get_setting("post_channel_id") == str(OLD_POST_CHANNEL_ID)
+    assert not db.get_setting(POST_CHANNEL_MIGRATION_KEY)
+    assert sender.texts == []
+    db.close()
+
+
+def test_migrate_post_channel_silent_without_admin_chat():
+    """ADMIN_CHAT_ID не задан — переезд беззвучный (уведомления некуда)."""
+    db = Database(Path(tempfile.mkdtemp(prefix="hirify_mod_")) / "t.db")
+    db.set_setting("post_channel_id", str(OLD_POST_CHANNEL_ID))
+    cfg = make_cfg(post_channel_id=0, admin=0)
+    sender = FakeSender()
+
+    asyncio.run(migrate_post_channel(cfg, db, FakeBindBot(), sender))
+
+    assert db.get_setting("post_channel_id") == "-1006005639578"
+    assert sender.texts == []
     db.close()

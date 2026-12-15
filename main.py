@@ -20,6 +20,7 @@ from app.db import Database
 from app.hirify import HirifyClient
 from app.hirify_rest import HirifyRestClient
 from app.monitor import Monitor
+from app.moderation import migrate_post_channel
 from app.propose_bot import start_propose_bot
 from app.sender import VacancySender
 from app.services import Services
@@ -119,6 +120,12 @@ async def run() -> None:
         await bot.set_my_commands(visible_commands(cfg))
     except Exception as e:  # noqa: BLE001
         log.warning("Не удалось установить меню команд: %s", e)
+
+    # Разовый переезд канала публикаций на @gwvaki (решение владельца
+    # 15.12.2026): до старта монитора — чтобы первая же вакансия ушла
+    # уже в новый канал. Условия и повторы — migrate_post_channel.
+    await migrate_post_channel(cfg, db, bot, sender)
+
     # фоновый мониторинг + приём команд
     monitor_task = asyncio.create_task(monitor.run_forever())
     # старт-строка режима (rest/cookie, ключ, деградация — одной строкой)

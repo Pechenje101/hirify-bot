@@ -104,6 +104,77 @@ async def auto_bind_channel(chat_id: int, title: str, cfg, db, sender) -> bool:
     return True
 
 
+# ------------------------------------------- переезд канала публикаций
+
+# Решение владельца 15.12.2026: лента вакансий переезжает с @Gambleworkvac
+# на новый @gwvaki («GW | Вакансии»), старый канал остаётся точкой входа.
+# Привязка хранится в БД (post_channel_id) и перекрывает POST_CHANNEL_ID:
+# правка файла БД в репо эстафету ранов не переживает (замещённый ран
+# допушивает свою копию поверх), а /setchannel доступен только владельцу
+# в чате. Поэтому переключаемся на СТАРТЕ: один раз (маркер в settings),
+# get_chat'ом бота — он уже добавлен админом @gwvaki с правом публикации.
+OLD_POST_CHANNEL_ID = -1004316610491  # @Gambleworkvac — прежний канал
+NEW_POST_CHANNEL_NAME = "@gwvaki"  # «GW | Вакансии» — новый канал
+POST_CHANNEL_MIGRATION_KEY = "post_channel_gwvaki_migrated"
+
+
+async def migrate_post_channel(cfg, db, bot, sender) -> None:
+    """Разовый перенос привязки канала публикаций на @gwvaki.
+
+    Условия: миграция ещё не выполнялась (нет маркера), канал не задан
+    через окружение и в БД привязан прежний канал (владелец уже мог
+    перебиндить сам — тогда не вмешиваемся). Сбой Telegram или отсутствие
+    права постить НЕ фатальны: конвейер продолжает работать со старым
+    каналом, повтор — на следующем старте (маркер ставится только при
+    успехе).
+    """
+    if cfg.post_channel_id:
+        return  # канал задан окружением — явная настройка, не трогаем
+    if db.get_setting(POST_CHANNEL_MIGRATION_KEY):
+        return  # уже выполнялась (или владелец после неё перебиндил сам)
+    if (db.get_setting("post_channel_id") or "").strip() != str(OLD_POST_CHANNEL_ID):
+        return  # привязки к прежнему каналу нет — делать нечего
+    try:
+        chat = await bot.get_chat(NEW_POST_CHANNEL_NAME)
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat.id, me.id)
+    except Exception as e:  # noqa: BLE001 — Telegram моргнул: повтор на следующем старте
+        log.warning("Миграция канала публикаций: @gwvaki недоступен (%s) — "
+                    "остаюсь на прежнем канале", e)
+        return
+    can_post = member.status == "creator" or bool(
+        getattr(member, "can_post_messages", False))
+    if not can_post:
+        log.warning("Миграция: бот не может постить в @gwvaki (статус %s) — "
+                    "остаюсь на прежнем канале", member.status)
+        if cfg.admin_chat_id:
+            try:
+                await sender.send_text(
+                    cfg.admin_chat_id,
+                    "⚠️ Не переключился на @gwvaki: у бота нет права публиковать "
+                    "посты в этом канале. Добавьте его админом с правом "
+                    "«Публикация сообщений» — переключение повторится при "
+                    "следующем старте бота.",
+                )
+            except Exception as e:  # noqa: BLE001 — уведомление не критично
+                log.warning("Алерт о невозможности миграции не ушёл: %s", e)
+        return
+    db.set_setting("post_channel_id", str(chat.id))
+    db.set_setting(POST_CHANNEL_MIGRATION_KEY, "1")
+    log.info("Канал публикаций переключён: @Gambleworkvac → @gwvaki (%s)", chat.id)
+    if cfg.admin_chat_id:
+        try:
+            await sender.send_text(
+                cfg.admin_chat_id,
+                f"📡 Канал публикаций переключён: <b>@Gambleworkvac → @gwvaki</b>"
+                f" (id <code>{chat.id}</code>).\nНовые вакансии публикуются в"
+                " @gwvaki — старый канал больше постов не получает. Вернуть:"
+                " /setchannel @Gambleworkvac · очередь: /pending",
+            )
+        except Exception as e:  # noqa: BLE001 — уведомление не критично
+            log.warning("Уведомление о переезде канала не ушло: %s", e)
+
+
 # ---------------------------------------------------------------- панель
 
 def panel_text(title: str, company: str = "", salary: str = "",
