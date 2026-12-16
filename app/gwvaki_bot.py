@@ -9,9 +9,9 @@
   «🎲 Открыть вакансии» (Telegram требует https — GitHub Pages подходит);
 - web_app-кнопка «Вакансии» в меню (☰) КАНАЛА ДИАЛОГА с ботом —
   set_chat_menu_button без chat_id задаёт её дефолтом для всех чатов бота;
-- старт-нотис владельцу (ADMIN_CHAT_ID) «мини-апп поднят» + та же кнопка:
-  владельцу видно, что витрина жива после каждого рана (раны сменяются —
-  заметка приходит при каждом старте, это не спам, а пульс).
+  БОТ МОЛЧИТ: никаких системных сообщений никуда не шлёт (просьба
+  владельца 16.12: в чатах не должно быть «пульс живости» — пульс
+  виден в логах рана «Бот мини-аппа запущен»).
 
 Живёт в том же процессе, что и основной бот (третий поллинг рядом с
 propose-ботом): одна секретовая база, ноль отдельной инфраструктуры.
@@ -77,10 +77,6 @@ def app_keyboard(url: str) -> InlineKeyboardMarkup:
     ]])
 
 
-def _describe(url: str) -> str:
-    return "https://" + url.split("://", 1)[-1] if "://" in url else url
-
-
 async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
     """Запустить поллинг @Gwvaki_bot, если задан GWVAKI_APP_TOKEN.
 
@@ -141,18 +137,6 @@ async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
 
     dp = Dispatcher()
     dp.include_router(router)
-
-    if cfg.admin_chat_id:
-        try:
-            await gbot.send_message(
-                cfg.admin_chat_id,
-                "🚀 <b>Gwaki Jobs</b> — мини-апп поднят\n"
-                f"URL: {_describe(url)}\nКнопка для проверки:",
-                reply_markup=app_keyboard(url),
-            )
-        except Exception as e:  # noqa: BLE001 — владелец мог не нажать /start
-            log.warning("Старт-нотис мини-аппа владельцу не ушёл "
-                        "(бот не запущен у него в личке?): %s", e)
 
     log.info("Бот мини-аппа запущен: @%s → %s", me.username, url)
     return asyncio.create_task(
