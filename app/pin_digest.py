@@ -14,13 +14,22 @@
   БРАУЗЕР — поэтому диплинк t.me/<бот мини-аппа>?startapp=… (gwvaki_app_bot):
   открывает главное мини-апп бота нативно в Telegram, без промежуточных
   экранов (меню-кнопку ☰ боту ставит start_gwvaki_bot);
-- пост — обычное текстовое сообщение канала: владелец-админ может
-  править его руками; следующий автоспринт перепишет своим содержимым.
+- КОНТРАКТ ВЛАДЕНИЯ (правка 16.12, после жалобы «автообновление затирает
+  мои ручные правки»): владелец владеет ВСЕМ текстом поста, кроме списка
+  вакансий; бот при обновлении читает ЖИВОЙ текст поста (тихий форвард в
+  админ-чат с мгновенным удалением: Bot API не умеет читать сообщение по
+  id, а forward_message возвращает полный текст) и вклеивает в него только
+  свежий список — шапка/подвал/удалённый хвост «…и ещё» владельца
+  сохраняются. Список — строки «📌 день», «N. вакансия», «…и ещё»,
+  «Пока пусто»: их бот перезаписывает, остальное не трогает.
 
-Механика обновлений: msg_id поста и хеш последнего записанного текста
+Механика обновлений: msg_id поста и хеш последнего записанного состава
 лежат в настройках БД (переживают эстафету ранов). Хеш не совпал —
-edit_message_text; пост удалён руками/бит — создаём заново и
-переприкрепляем (pin замещает прежний: двух закрепов не бывает).
+edit_message_text (вклейка списка в живой текст, фолбэк на полный шаблон:
+нет админ-чата/форвард не прошёл/маркеры списка не найдены/не влезло);
+пост удалён руками/бит — создаём заново и переприкрепляем (pin замещает
+прежний: двух закрепов не бывает). Хеш совпал — пост ВООБЩЕ не трогаем:
+ручные правки владельца живут, пока состав не меняется.
 Пусто PIN_DIGEST_CHANNEL — всё выключено и молчит (каждый проход —
 одна проверка env). Канал недоступен (права сняли) — WARNING, не
 исключение: конвейер публикаций важнее витрины.
@@ -30,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import html as html_mod
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -61,6 +71,19 @@ FOOTER = (
 
 # Строка, когда в окне пусто (пост всё равно существует и закреплён —
 # подписчик должен видеть живую точку входа, а не пустоту).
+EMPTY_TEXT = "Пока пусто — вакансии появятся после первых публикаций."
+
+# Маркер строки списка вакансий в ЖИВОМ тексте поста: «📌 день», «N. …»,
+# «…и ещё», «Пока пусто» — от первой до последней такой строки список
+# перезаписывается ботом; что до/после — территория владельца. Не
+# начинайте свои строки в шапке/подвале с «N. » или «📌» — бот примет
+# их за список.
+LIST_MARK = re.compile(r"^(?:📌|\d+\.\s|…и ещё|Пока пусто)")
+
+# «обновлено 16.12, 00:38» в шапке (владелец мог переписать разделители —
+# ловим и «16.12 в 00:38»): штамп — информация бота, строка — владельца.
+_STAMP_RE = re.compile(
+    r"(обновлено\s+)(\d{1,2}\.\d{2}[^\d]{0,4}\d{1,2}:\d{2})", re.IGNORECASE)
 
 TITLE_MAX = 60
 META_MAX = 40
@@ -140,17 +163,18 @@ def _item_line(i: int, r: dict) -> str:
     return line
 
 
-def _digest_body(rows: list[dict], now: datetime,
+def _digest_list(rows: list[dict], now: datetime,
                  max_items: int = 40) -> str:
-    """Тело поста: дни → вакансии → хвост «…и ещё» + подвал. БЕЗ шапки со
-    штампом времени: хеш считается по телу, иначе каждая правка монитора
-    дёргала бы edit только ради «обновлено 03:28». Длина режется ПРИ
-    сборке от лимита сообщения (4096) с запасом на шапку; потолок
+    """Только СПИСОК вакансий: дни → строки → хвост «…и ещё». БЕЗ шапки
+    и подвала: это единственная часть поста, которой владеет бот (см.
+    контракт владения в докстринге модуля) — она же вклеивается в живой
+    текст владельца через _merge_pin_text. Длина режется ПРИ сборке от
+    лимита сообщения (4096) с запасом на шапку/подвал/хвост; потолок
     max_items — отдельный.
     """
     total = len(rows)
     if not total:
-        return "Пока пусто — вакансии появятся после первых публикаций." + FOOTER
+        return EMPTY_TEXT
 
     budget = 4096 - 200 - len(FOOTER) - 80  # 200 — шапка, 80 — хвост «…и ещё»
     parts: list[str] = []
@@ -181,7 +205,13 @@ def _digest_body(rows: list[dict], now: datetime,
 
     if total > shown:
         parts += ["", f"…и ещё {total - shown} — в каталоге (кнопка ниже)"]
-    return "\n".join(parts) + FOOTER
+    return "\n".join(parts)
+
+
+def _digest_body(rows: list[dict], now: datetime,
+                 max_items: int = 40) -> str:
+    """Тело поста: список + подвал (база хеша и полного шаблона)."""
+    return _digest_list(rows, now, max_items) + FOOTER
 
 
 def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = None,
@@ -232,8 +262,109 @@ def _content_hash(text: str, link: str) -> str:
     return hashlib.sha256(f"{text}|{link}|{PIN_BUTTON_TEXT}".encode()).hexdigest()
 
 
+def _merge_pin_text(live: str, fresh_list: str) -> Optional[str]:
+    """Вклеить свежий список в ЖИВОЙ текст поста, сохранив вёрстку
+    владельца (шапку, подвал, удалённые строки) — контракта владения.
+
+    Список в живом тексте = строки от первой до последней с маркером
+    LIST_MARK («📌 день» / «N. вакансия» / «…и ещё» / «Пока пусто»);
+    что до и после — переносится в новый пост как есть. Хвост «…и ещё»
+    уважает решение владельца: в живом посте его нет (удалили руками) —
+    не возвращаем. Маркеры не найдены — None: вёрстку переработали
+    настолько, что вклейка ненадёжна (вызывающий пишет полный шаблон).
+    """
+    lines = live.split("\n")
+    marks = [i for i, ln in enumerate(lines) if LIST_MARK.match(ln)]
+    if not marks:
+        return None
+    fresh = fresh_list.split("\n")
+    if (any(ln.startswith("…и ещё") for ln in fresh)
+            and not any(ln.startswith("…и ещё") for ln in lines)):
+        while fresh and fresh[-1] == "":      # пустые перед хвостом
+            fresh.pop()
+        if fresh and fresh[-1].startswith("…и ещё"):
+            fresh.pop()
+        if fresh and fresh[-1] == "":
+            fresh.pop()
+    return "\n".join(lines[:marks[0]] + fresh + lines[marks[-1] + 1:])
+
+
+def _restamp(text: str, now: datetime) -> str:
+    """Освежить «обновлено …» в сохранённой шапке владельца. Строку он
+    мог переписать или удалить — нет совпадения, нет и обновления."""
+    return _STAMP_RE.sub(
+        lambda m: m.group(1) + now.strftime("%d.%m, %H:%M"), text, count=1)
+
+
+async def _read_post_text(bot, cfg, chan: str, msg_id: int) -> Optional[str]:
+    """Прочитать ЖИВОЙ текст поста-дайджеста (с ручными правками владельца).
+
+    Bot API не умеет читать сообщение по id, но forward_message возвращает
+    ПОЛНЫЙ Message: тихий (disable_notification) форвард поста в админ-чат,
+    html_text — тот же HTML, что мы пишем сами, копия удаляется сразу.
+    Не задан админ-чат / форвард не прошёл — None: вызывающий честно
+    перепишет пост полным шаблоном (лучше потерять вёрстку, чем список).
+    """
+    admin = int(getattr(cfg, "admin_chat_id", 0) or 0)
+    if not admin:
+        log.warning("ADMIN_CHAT_ID не задан: живой текст дайджеста не "
+                    "прочитать — обновление перепишет вёрстку владельца")
+        return None
+    fwd = None
+    try:
+        fwd = await bot.forward_message(
+            chat_id=admin, from_chat_id=chan, message_id=msg_id,
+            disable_notification=True)
+        text = fwd.html_text if fwd.text else None
+        if text is None:
+            log.warning("Пост %s без текста (медиа?) — читаем как пустой", msg_id)
+        return text
+    except Exception as e:  # noqa: BLE001 — чтение витрины не критично
+        log.warning("Живой текст дайджест-поста %s не прочитан (%s) — "
+                    "обновление перепишет вёрстку владельца", msg_id, e)
+        return None
+    finally:
+        if fwd is not None:
+            try:
+                await bot.delete_message(admin, fwd.message_id)
+            except Exception:  # noqa: BLE001 — копия могла сама исчезнуть
+                pass
+
+
+async def _edit_pin_post(bot, chan: str, msg_id: int, text: str,
+                         markup) -> str:
+    """edit_message_text поста дайджеста → 'ok' / 'not_modified' /
+    'too_long' / 'fail' (пост удалён/бит — нужно пересоздание)."""
+    try:
+        await bot.edit_message_text(
+            text, chat_id=chan, message_id=msg_id,
+            parse_mode="HTML", disable_web_page_preview=True,
+            reply_markup=markup,
+        )
+        return "ok"
+    except TelegramBadRequest as e:
+        s = str(e).lower()
+        if "message is not modified" in s:
+            return "not_modified"
+        if "too long" in s:
+            return "too_long"
+        log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
+                    msg_id, e)
+        return "fail"
+    except Exception as e:  # noqa: BLE001 — пост мог быть удалён руками
+        log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
+                    msg_id, e)
+        return "fail"
+
+
 async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     """Синхронизировать закреплённый пост с окном последних N дней.
+
+    Каскад: (1) прочитать живой текст и вклеить в него только свежий
+    список — ручные правки владельца (шапка, подвал, удалённый хвост)
+    переживают обновление; (2) полный шаблон — нет админ-чата/форварда/
+    маркеров списка или вёрстка владельца не влезла в 4096; (3) пост
+    удалён/бит — создать заново и переприкрепить.
 
     True — пост актуален (создан/отредактирован или совпал хеш). False —
     выключено (PIN_DIGEST_CHANNEL пуст) или канал недоступен; оба случая
@@ -251,11 +382,13 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     # хеш — по ТЕЛУ без штампа времени и по кнопке: правка поста только при
     # изменении состава (новая вакансия/закрытие/удаление/снятие устаревшего)
     # или смене кнопки, а не каждую проверку монитора ради «обновлено 03:28»
-    body = _digest_body(rows, now, max_items=max_items)
+    fresh_list = _digest_list(rows, now, max_items=max_items)
+    body = fresh_list + FOOTER
     markup = pin_digest_keyboard(link)
     digest = _content_hash(body, link or "")
     if db.get_setting(KEY_HASH, "") == digest:
-        return True  # состав не менялся — edit не нужен
+        return True  # состав не менялся — пост вообще не трогаем:
+        # ручные правки владельца живут, пока список не меняется
     text = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M")) \
         + "\n\n" + body
 
@@ -264,28 +397,37 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     if raw.lstrip("-").isdigit():
         msg_id = int(raw)
     if msg_id:
-        try:
-            await bot.edit_message_text(
-                text, chat_id=chan, message_id=msg_id,
-                parse_mode="HTML", disable_web_page_preview=True,
-                reply_markup=markup,
-            )
-            db.set_setting(KEY_HASH, digest)
-            log.info("Закреплённый дайджест обновлён (пост %s): %d вакансий",
-                     msg_id, len(rows))
-            return True
-        except TelegramBadRequest as e:
-            if "message is not modified" in str(e).lower():
-                # состав в посте уже тот же (например, хеш писала прошлая
-                # версия кода) — просто догоняем хеш, БЕЗ пересоздания:
-                # иначе получили бы дубль поста
+        need_tpl = True  # полный шаблон, если вклейка не удалась?
+        live = await _read_post_text(bot, cfg, chan, msg_id)
+        if live is not None:
+            merged = _merge_pin_text(live, fresh_list)
+            if merged is not None:
+                res = await _edit_pin_post(bot, chan, msg_id,
+                                           _restamp(merged, now), markup)
+                if res in ("ok", "not_modified"):
+                    # not_modified: состав в посте уже тот же (например, хеш
+                    # писала прошлая версия кода) — просто догоняем хеш,
+                    # БЕЗ пересоздания: иначе получили бы дубль поста
+                    db.set_setting(KEY_HASH, digest)
+                    log.info("Дайджест-пост %s обновлён с сохранением вёрстки "
+                             "владельца: %d вакансий", msg_id, len(rows))
+                    return True
+                if res == "too_long":
+                    log.warning("Вёрстка владельца в посте %s не влезла в "
+                                "лимит 4096 — пишу стандартный шаблон", msg_id)
+                else:  # 'fail' — пост удалён/бит: стандартная правка упала бы
+                    need_tpl = False  # так же — сразу пересоздание
+            else:
+                log.warning("В посте %s не найден список вакансий (владелец "
+                            "переработал вёрстку?) — пишу стандартный шаблон",
+                            msg_id)
+        if need_tpl:
+            res = await _edit_pin_post(bot, chan, msg_id, text, markup)
+            if res in ("ok", "not_modified"):
                 db.set_setting(KEY_HASH, digest)
+                log.info("Закреплённый дайджест обновлён (пост %s): "
+                         "%d вакансий", msg_id, len(rows))
                 return True
-            log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
-                        msg_id, e)
-        except Exception as e:  # noqa: BLE001 — пост мог быть удалён руками
-            log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
-                        msg_id, e)
 
     # создание нового поста (первый запуск / прежний удалён владельцем)
     try:

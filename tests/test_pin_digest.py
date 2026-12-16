@@ -2,9 +2,11 @@
 
 Ядро без сети (как test_gwvaki_site): рендер окна N дней (группировка по
 дням МСК, ссылки на посты нового канала, 🔒 у закрытых, потолок и лимит
-4096), клавиатура-кнопка на мини-апп и флоу refresh на фейк-боте
-(создать+закреп → хеш без правки → edit при изменении → пересоздание,
-когда прежний пост удалён руками; выключено пустым env).
+4096), клавиатура-кнопка на мини-апп, вклейка списка в живой текст
+(контракт владения: шапка/подвал владельца переживают обновление) и
+флоу refresh на фейк-боте с чтением поста форвардом (создать+закреп →
+хеш без правки → edit при изменении → пересоздание, когда прежний пост
+удалён руками; выключено пустым env).
 """
 import asyncio
 import sys
@@ -18,17 +20,22 @@ from app.config import Config  # noqa: E402
 from app.db import Database  # noqa: E402
 from app.parsing import vacancy_to_payload  # noqa: E402
 from app.pin_digest import (  # noqa: E402
-    KEY_HASH, KEY_MSG_ID, _digest_body, app_deeplink, pin_digest_keyboard,
-    refresh_pin_digest, render_pin_digest,
+    EMPTY_TEXT, KEY_HASH, KEY_MSG_ID, _digest_body, _merge_pin_text,
+    _restamp, app_deeplink, pin_digest_keyboard, refresh_pin_digest,
+    render_pin_digest,
 )
 from app.textparse import parse_vacancy_text  # noqa: E402
 
 APP_URL = "https://pechenje101.github.io/gwvaki-jobs/"
 DEEPLINK = "https://t.me/Gwvaki_bot?startapp=pin"
+ADMIN = 999
 
 
 class FakeBot:
-    """Минимум Bot API для refresh: send/edit/pin (+ флаг «пост удалён»)."""
+    """Минимум Bot API для refresh: send/edit/pin (+ флаг «пост удалён»)
+    и чтение живого текста поста через форвард в админ-чат (как настоящий
+    _read_post_text): live[ msg_id] — что стоит в канале СЕЙЧАС, туда же
+    пишутся правки владельца (owner_edit) и наши edit/send."""
 
     def __init__(self):
         self.sent = []          # (chat_id, text)
@@ -36,19 +43,38 @@ class FakeBot:
         self.pins = []          # (chat_id, message_id)
         self.next_id = 500
         self.fail_edit = False
+        self.live = {}          # message_id → живой текст поста
+        self.forwards = []      # (chat_id, from_chat_id, message_id)
+        self.deleted = []       # удалённые форвард-копии
+
+    def owner_edit(self, msg_id, text):
+        """Владелец правил пост руками в Telegram — это и есть жалоба
+        16.12: правки не должны затираться автообновлением."""
+        self.live[msg_id] = text
 
     async def send_message(self, chat_id, text, **kw):
         self.next_id += 1
         self.sent.append((chat_id, text))
+        self.live[self.next_id] = text
         return SimpleNamespace(message_id=self.next_id)
 
     async def edit_message_text(self, text, chat_id, message_id, **kw):
         if self.fail_edit:
             raise RuntimeError("message to edit not found")
         self.edits.append((chat_id, message_id, text))
+        self.live[message_id] = text
 
     async def pin_chat_message(self, chat_id, message_id, **kw):
         self.pins.append((chat_id, message_id))
+
+    async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
+        self.forwards.append((chat_id, from_chat_id, message_id))
+        text = self.live.get(message_id)
+        return SimpleNamespace(message_id=9000 + message_id,
+                               text=text, html_text=text)
+
+    async def delete_message(self, chat_id, message_id, **kw):
+        self.deleted.append((chat_id, message_id))
 
 
 def _mk_db():
@@ -80,7 +106,7 @@ def _posted(db, jid, msg_id, status="posted", days_ago=0):
 
 def CFG():
     return Config(pin_digest_channel="-100123", pin_digest_days=5,
-                  gwvaki_app_url=APP_URL)
+                  gwvaki_app_url=APP_URL, admin_chat_id=ADMIN)
 
 
 def test_render_groups_days_and_links():
@@ -155,6 +181,77 @@ def test_hash_ignores_stamp():
     assert render_pin_digest(rows, 5, now=t1) != render_pin_digest(rows, 5, now=t2)
 
 
+def test_merge_pin_text_units():
+    """Вклейка списка в живой текст: шапка/подвал владельца нетронуты,
+    хвост «…и ещё» не навязывается, без маркеров — None (полный шаблон)."""
+    live = ("Своя шапка\n\n📌 <b>Сегодня · 16.12</b>\n"
+            "1. Старая вакансия\n\n—\n<i>свой подвал</i>")
+    merged = _merge_pin_text(live, "📌 <b>Сегодня · 16.12</b>\n1. Новая\n2. Ещё")
+    assert merged == ("Своя шапка\n\n📌 <b>Сегодня · 16.12</b>\n"
+                      "1. Новая\n2. Ещё\n\n—\n<i>свой подвал</i>")
+    # хвост удалён владельцем — не возвращаем
+    m = _merge_pin_text("Шапка\n1. A", "1. A\n\n…и ещё 5 — в каталоге (кнопка ниже)")
+    assert m == "Шапка\n1. A" and "…" not in m
+    # хвост владельцем оставлен — обновляем (свежий из списка)
+    m = _merge_pin_text("Шапка\n1. A\n\n…и ещё 2 — x",
+                        "1. A\n\n…и ещё 5 — в каталоге (кнопка ниже)")
+    assert "…и ещё 5" in m and "…и ещё 2" not in m
+    # пустое окно: список заменяется заглушкой, обвязка — как у владельца
+    m = _merge_pin_text("Шапка\n1. A\n\n—\nфутер", EMPTY_TEXT)
+    assert m == f"Шапка\n{EMPTY_TEXT}\n\n—\nфутер"
+    # маркеров нет — вклейка невозможна
+    assert _merge_pin_text("владелец всё переработал", "1. A") is None
+
+
+def test_restamp():
+    """Штамп «обновлено …» в шапке владельца осведляется; строку он мог
+    переписать (другие разделители) или удалить — тогда не трогаем."""
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 16, 4, 30, tzinfo=timezone.utc)
+    assert _restamp("<i>обновлено 01.01, 05:00 МСК</i>", now) \
+        == "<i>обновлено 16.12, 04:30 МСК</i>"
+    assert _restamp("Обновлено 01.01 в 05:00", now) == "Обновлено 16.12, 04:30"
+    assert _restamp("штамп удалли владельцем", now) == "штамп удалли владельцем"
+
+
+def test_refresh_keeps_owner_formatting():
+    """Жалоба 16.12: владелец правил закреп руками (своя шапка «Дайджест»,
+    убрал подвал и хвост), публикация новой вакансии затирала правки
+    шаблоном. Теперь обновляется ТОЛЬКО список: шапка/подвал живы,
+    удалённый хвост не возвращается, штамп в шапке осведляется."""
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot, cfg = FakeBot(), CFG()
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True  # создан
+
+    # владелец переработал пост руками: своя шапка, подвал убрал целиком
+    bot.owner_edit(501, "🎯 <b>Дайджест вакансий</b>\n"
+                        "<i>обновлено 01.01, 05:00 МСК</i>\n\n"
+                        "📌 <b>Сегодня · 16.12</b>\n"
+                        '1. <a href="https://t.me/gwvaki/11">Senior Media'
+                        ' Buyer</a> — <i>BetCorp · $3–5k</i>')
+    _job(db, 2, "Affiliate Manager")
+    _posted(db, 2, 22)
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+
+    # живой текст читался форвардом в админ-чат, копия удалена сразу
+    assert bot.forwards == [(ADMIN, "-100123", 501)]
+    assert bot.deleted == [(ADMIN, 9501)]
+    assert len(bot.sent) == 1                  # пост не дублируется
+    assert len(bot.edits) == 1                 # ровно одна правка
+    text = bot.edits[0][2]
+    assert "🎯 <b>Дайджест вакансий</b>" in text   # шапка владельца жива
+    assert "GW · свежие вакансии" not in text     # шаблон не навязан
+    assert "Список живёт сам" not in text         # подвал не вернулся
+    assert "t.me/gwvaki/22" in text               # список обновился
+    assert "t.me/gwvaki/11" in text
+    assert "обновлено 16.12," in text and "01.01" not in text  # штамп свежий
+    # состав не менялся — пост вообще не трогаем (правки живут дальше)
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.edits) == 1 and len(bot.forwards) == 1
+
+
 def test_refresh_flow_create_edit_recreate():
     db, _ = _mk_db()
     _job(db, 1, "Senior Media Buyer")
@@ -221,6 +318,7 @@ def test_refresh_not_modified_no_duplicate():
 
     bot2 = _NM()
     bot2.sent, bot2.pins = bot.sent, bot.pins
+    bot2.live = dict(bot.live)   # живой пост на месте (вклейка тоже упадёт в not_modified)
     assert asyncio.run(refresh_pin_digest(bot2, cfg, db)) is True
     assert len(bot2.sent) == 1                     # дубля нет — не создавали
     assert db.get_setting(KEY_HASH, "") != "stale-hash-of-old-format"
