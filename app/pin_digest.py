@@ -9,9 +9,11 @@
 - новые публикации дописываются сразу (крючки публикации/закрытия/
   удаления в handlers), устаревшие снимаются проходами монитора
   (maybe_scheduled, не чаще PIN_DIGEST_REFRESH_MIN);
-- внизу — кнопка-ссылка на мини-апп (gwvaki_app_url): в каналах
-  web_app-кнопки недоступны (private chats only), URL-кнопка открывает
-  каталог в браузере Telegram и выглядит как приложение;
+- внизу — кнопка «Вакансии»: web_app-кнопки в каналах недоступны
+  (private chats only), а url-кнопка на https-адрес сайта открывала бы
+  БРАУЗЕР — поэтому диплинк t.me/<бот мини-аппа>?startapp=… (gwvaki_app_bot):
+  открывает главное мини-апп бота нативно в Telegram, без промежуточных
+  экранов (меню-кнопку ☰ боту ставит start_gwvaki_bot);
 - пост — обычное текстовое сообщение канала: владелец-админ может
   править его руками; следующий автоспринт перепишет своим содержимым.
 
@@ -68,7 +70,9 @@ KEY_MSG_ID = "pindigest_msg_id"
 KEY_HASH = "pindigest_hash"
 KEY_REFRESH_TS = "pindigest_refreshed_at"
 
-PIN_BUTTON_TEXT = "🎲 Открыть каталог вакансий"
+# Кнопка под постом: короткая — закреп читают с телефона, ширина кнопки
+# на вес золота (просьба владельца 16.12: просто «Вакансии»).
+PIN_BUTTON_TEXT = "Вакансии"
 
 
 def _link_base() -> str:
@@ -193,11 +197,28 @@ def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = Non
     return head + "\n\n" + _digest_body(rows, now, max_items)
 
 
-def pin_digest_keyboard(app_url: str) -> Optional[InlineKeyboardMarkup]:
-    """Кнопка под постом — в мини-апп. В каналах web_app-кнопок нет
-    (private chats only), поэтому URL-кнопка: открывает каталог в
-    браузере Telegram. Пусто/не-https app_url — без кнопки."""
-    url = (app_url or "").strip()
+def app_deeplink(cfg) -> Optional[str]:
+    """Куда ведёт кнопка закрепа: диплинк t.me/<бот мини-аппа>?startapp=…
+
+    Главное мини-апп бота (меню-кнопка ☰, ставит start_gwvaki_bot)
+    открывается по такой ссылке нативно в Telegram — как из бота, без
+    экрана «открыть ссылку?» и без браузера (https-адрес сайта давал
+    именно браузер — жалоба владельца 16.12). startapp-значение приедет
+    в мини-апп как start_param (JS его не читает, но ссылка помечена
+    «открыт из закрепа»). Бот не задан — фолбэк на gwvaki_app_url (браузер:
+    хуже, чем мини-апп, лучше, чем ничего); нет и его — кнопки не будет.
+    """
+    name = (getattr(cfg, "gwvaki_app_bot", "") or "").strip().lstrip("@")
+    if name:
+        return f"https://t.me/{name}?startapp=pin"
+    url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
+    return url if url.startswith("https://") else None
+
+
+def pin_digest_keyboard(link: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+    """Кнопка «Вакансии» под постом. web_app-кнопки в каналах недоступны
+    (private chats only) — url-кнопка с диплинком на мини-апп бота."""
+    url = (link or "").strip()
     if not url.startswith("https://"):
         return None
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -205,9 +226,10 @@ def pin_digest_keyboard(app_url: str) -> Optional[InlineKeyboardMarkup]:
     ]])
 
 
-def _content_hash(text: str, app_url: str) -> str:
-    """Хеш «текст+кнопка»: пост правится и при смене ссылки мини-аппа."""
-    return hashlib.sha256(f"{text}|{app_url}".encode()).hexdigest()
+def _content_hash(text: str, link: str) -> str:
+    """Хеш «текст+кнопка»: пост правится и при смене ссылки или ПОДПИСИ
+    кнопки (подпись — константа кода: сменили в коде → пост обновится)."""
+    return hashlib.sha256(f"{text}|{link}|{PIN_BUTTON_TEXT}".encode()).hexdigest()
 
 
 async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
@@ -222,16 +244,16 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
         return False
     days = max(1, int(getattr(cfg, "pin_digest_days", 5) or 5))
     max_items = max(1, int(getattr(cfg, "pin_digest_max_items", 40) or 40))
-    app_url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
+    link = app_deeplink(cfg)
 
     rows = db.recent_channel_posts(days=days)
     now = datetime.now(_MSK)
-    # хеш — по ТЕЛУ без штампа времени: правка поста только при изменении
-    # состава (новая вакансия/закрытие/удаление/снятие устаревшего), а не
-    # каждую проверку монитора ради «обновлено 03:28»
+    # хеш — по ТЕЛУ без штампа времени и по кнопке: правка поста только при
+    # изменении состава (новая вакансия/закрытие/удаление/снятие устаревшего)
+    # или смене кнопки, а не каждую проверку монитора ради «обновлено 03:28»
     body = _digest_body(rows, now, max_items=max_items)
-    markup = pin_digest_keyboard(app_url)
-    digest = _content_hash(body, app_url)
+    markup = pin_digest_keyboard(link)
+    digest = _content_hash(body, link or "")
     if db.get_setting(KEY_HASH, "") == digest:
         return True  # состав не менялся — edit не нужен
     text = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M")) \

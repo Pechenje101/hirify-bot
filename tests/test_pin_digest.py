@@ -18,12 +18,13 @@ from app.config import Config  # noqa: E402
 from app.db import Database  # noqa: E402
 from app.parsing import vacancy_to_payload  # noqa: E402
 from app.pin_digest import (  # noqa: E402
-    KEY_HASH, KEY_MSG_ID, _digest_body, pin_digest_keyboard,
+    KEY_HASH, KEY_MSG_ID, _digest_body, app_deeplink, pin_digest_keyboard,
     refresh_pin_digest, render_pin_digest,
 )
 from app.textparse import parse_vacancy_text  # noqa: E402
 
 APP_URL = "https://pechenje101.github.io/gwvaki-jobs/"
+DEEPLINK = "https://t.me/Gwvaki_bot?startapp=pin"
 
 
 class FakeBot:
@@ -123,11 +124,20 @@ def test_render_cap_and_length():
 
 
 def test_keyboard_button():
-    kb = pin_digest_keyboard(APP_URL)
-    assert kb and kb.inline_keyboard[0][0].url == APP_URL
-    assert kb.inline_keyboard[0][0].text              # кнопка с подписью
-    assert pin_digest_keyboard("http://nossl") is None
+    """Кнопка — КОРОТКАЯ «Вакансии» (закреп читают с телефона) и ведёт
+    ДИПЛИНКОМ на мини-апп бота, а не на сайт в браузере (жалоба 16.12)."""
+    kb = pin_digest_keyboard(DEEPLINK)
+    assert kb and kb.inline_keyboard[0][0].url == DEEPLINK
+    assert kb.inline_keyboard[0][0].text == "Вакансии"
     assert pin_digest_keyboard("") is None
+    assert pin_digest_keyboard("http://nossl") is None   # не-https не пройдёт
+    # диплинк строится из username бота мини-аппа (gwvaki_app_bot)
+    assert app_deeplink(CFG()) == DEEPLINK
+    # бота не задали — честный фолбэк на https-адрес сайта
+    assert app_deeplink(Config(gwvaki_app_bot="",
+                               gwvaki_app_url=APP_URL)) == APP_URL
+    # нет ни бота, ни сайта — кнопки не будет
+    assert app_deeplink(Config(gwvaki_app_bot="", gwvaki_app_url="")) is None
 
 
 def test_hash_ignores_stamp():

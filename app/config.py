@@ -508,6 +508,12 @@ class Config:
     # URL мини-аппа (GitHub Pages репо gwvaki-jobs): https-ссылка для
     # web_app-кнопок (Telegram требует https; github.io подходит).
     gwvaki_app_url: str = field(default_factory=lambda: os.getenv("GWVAKI_APP_URL", "").strip())
+    # Username бота мини-аппа (@Gwvaki_bot) — для ДИПЛИНК-кнопок вне
+    # приватных чатов: web_app-кнопки в каналах Telegram не разрешает, а
+    # url-кнопка на https-адрес открывает БРАУЗЕР. t.me/<bot>?startapp=…
+    # открывает главное мини-апп бота нативно в Telegram (меню-кнопку ☰
+    # ставит start_gwvaki_bot при каждом старте). Дефолт — имя живого бота.
+    gwvaki_app_bot: str = field(default_factory=lambda: os.getenv("GWVAKI_APP_BOT", "Gwvaki_bot").strip())
     # Куда Contents API пишет jobs.json: 'owner/repo' и PAT с правом push.
     # PAT — из секрета PAT_TOKEN (сеть в бою: репо-токен не пушит чужие
     # репо). Пусто GWVAKI_JOBS_TOKEN = витрина молча выключена (локально).
