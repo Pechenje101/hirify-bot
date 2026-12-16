@@ -166,7 +166,12 @@ jobs:
           # +1 добавлен 15.12 живой пробой: recrutico_hiring (RecrutiCo,
           # iGaming/беттинг, 20/20 постов прошло детектор вакансий;
           # решение владельца — «там тоже публикуются релевантные нам»).
-          TG_CHANNELS: 'cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto,recrutico_hiring'
+          # +4 добавлены 16.12 по выбору владельца: partnerkin_job (Партнеркин),
+          # nda_careers (NDA.Careers), pro_vacancy (ProVacancy | Вакансии,
+          # Арбитраж), job_cpa (CPA Job). Все четыре проверены 16.12: публичные,
+          # анонимное превью t.me/s/ отдаёт 168-220 постов, детектор вакансий
+          # и INDUSTRY_STRICT дальше отсеют не-iGaming сами.
+          TG_CHANNELS: 'cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto,recrutico_hiring,partnerkin_job,nda_careers,pro_vacancy,job_cpa'
           # Чаты-источники (супергруппы): t.me/s чаты не отдаёт, сообщения
           # читает сам бот-участник (privacy у бота выключен). Фильтры для
           # чатов жёстче каналов: ТОЛЬКО русский язык и ТОЛЬКО удалёнка.

@@ -450,7 +450,7 @@ HIRIFY_FEEDS=remote,global,crypto        # по умолчанию: все тр�
 Настройка — в `.env` / окружении воркфлоу:
 
 ```
-TG_CHANNELS=cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto,recrutico_hiring
+TG_CHANNELS=cpa_people,opento_igaming,IT_iGaming,betting_job,igaming_work,igcwork,cryptoheadhunter,fintech_vacancy,HRCPAgram,holder_job_devs,iGamingoffice,gambling_vacancy,roi_hunters,fintech_work,workingincrypto,recrutico_hiring,partnerkin_job,nda_careers,pro_vacancy,job_cpa
 ```
 
 ## Чаты-источники (`GROUP_SOURCES`)
@@ -521,12 +521,24 @@ GROUP_WEB_PAUSE=0.6       # пауза между embed-запросами, се
 | `fintech_work` | финтех / пейменты (сеть betting_job; микс общих вакансий — режет модерация) |
 | `workingincrypto` | крипто / web3 / финтех (EN+RU, лучший из сетки cryptoheadhunter) |
 | `recrutico_hiring` | RecrutiCo: iGaming / беттинг — продукт, маркетинг, поддержка (EN+RU, хэштеги-вертикали) |
+| `partnerkin_job` | Партнеркин: арбитраж / SEO / affiliate — вакансии платформы и сети |
+| `nda_careers` | NDA.Careers: вакансии под NDA (iGaming / афф — формат «ID + @контакт») |
+| `pro_vacancy` | ProVacancy: вакансии, арбитраж трафика |
+| `job_cpa` | CPA Job: арбитраж / CPA-сети |
 
 Проверено 15.12 (+1 канал): `recrutico_hiring` 20/20 постов прошли
 детектор вакансий (зонд `tools/probe_channels.py`: HTTP 200, 144 КБ,
 свежий пост id=111 от 10.12), тематика — iGaming/беттинг (Media Buyer
 In-App, ORM Specialist, Traffic Processing Manager). Добавлен решением
 владельца 15.12.
+
+Проверено 16.12 (+4 канала по выбору владельца: `partnerkin_job`,
+`nda_careers`, `pro_vacancy`, `job_cpa`): все четыре публичные и живые —
+анонимное превью `t.me/s/` отдаёт 168-220 постов на канал (Партнеркин
+200, NDA.Careers 220, ProVacancy 215, CPA Job 168), существование и
+доступность подтверждены тем же GET-механизмом, каким их будет читать
+бот. Тематика — арбитраж/CPA/affiliates: ближе к вертикалям `cpa_people`
+и `HRCPAgram`; не-iGaming посты дальше отсеет `INDUSTRY_STRICT=1`.
 
 Проверено 25.11 (+4 канала): `gambling_vacancy` 19/20 постов-вакансий с
 контактом (посты день в день), `roi_hunters` 14/20, `workingincrypto`
