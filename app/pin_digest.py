@@ -31,6 +31,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .db import Database
@@ -58,7 +59,6 @@ FOOTER = (
 
 # Строка, когда в окне пусто (пост всё равно существует и закреплён —
 # подписчик должен видеть живую точку входа, а не пустоту).
-EMPTY_BODY = "\n\nПока пусто — вакансии появятся после первых публикаций."
 
 TITLE_MAX = 60
 META_MAX = 40
@@ -136,23 +136,20 @@ def _item_line(i: int, r: dict) -> str:
     return line
 
 
-def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = None,
-                      max_items: int = 40) -> str:
-    """Текст закреплённого поста: заголовок → дни → вакансии → хвост.
-
-    rows — recent_channel_posts (свежие сверху, posted+closed); группируем
-    по дню МСК. Длина режется ПРИ сборке: бюджет на строки считаем от
-    лимита сообщения (4096) минус заголовок/хвост, сверх — хвост
-    «…и ещё N — в каталоге»; потолок max_items — отдельный.
+def _digest_body(rows: list[dict], now: datetime,
+                 max_items: int = 40) -> str:
+    """Тело поста: дни → вакансии → хвост «…и ещё» + подвал. БЕЗ шапки со
+    штампом времени: хеш считается по телу, иначе каждая правка монитора
+    дёргала бы edit только ради «обновлено 03:28». Длина режется ПРИ
+    сборке от лимита сообщения (4096) с запасом на шапку; потолок
+    max_items — отдельный.
     """
-    now = now or datetime.now(_MSK)
-    head = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M"))
     total = len(rows)
     if not total:
-        return head + EMPTY_BODY + FOOTER
+        return "Пока пусто — вакансии появятся после первых публикаций." + FOOTER
 
-    budget = 4096 - len(head) - len(FOOTER) - 80  # 80 — хвост «…и ещё N»
-    lines: list[str] = [head]
+    budget = 4096 - 200 - len(FOOTER) - 80  # 200 — шапка, 80 — хвост «…и ещё»
+    parts: list[str] = []
     used = 0
     shown = 0
     cur_day: Optional[str] = None
@@ -160,25 +157,40 @@ def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = Non
         if shown >= max_items:
             break
         day = _msk_day(str(r.get("posted_at") or ""))
-        day_line = ""
+        head_day = ""
         if day != cur_day:
             if day:
                 label = _day_label(day, now, now - timedelta(days=1))
-                day_line = f"\n📌 <b>{E(label)}</b>"
+                head_day = f"📌 <b>{E(label)}</b>"
             cur_day = day
         item = _item_line(shown + 1, r)
-        add = len(day_line) + 1 + len(item)
+        add = (2 if head_day else 1) + len(head_day) + len(item)
         if used + add > budget:
             break
-        if day_line:
-            lines.append(day_line)
-        lines.append(item)
+        if head_day:
+            if parts:
+                parts.append("")  # пустая строка-отступ между днями
+            parts.append(head_day)
+        parts.append(item)
         used += add
         shown += 1
 
-    tail = f"\n…и ещё {total - shown} — в каталоге (кнопка ниже)" \
-        if total > shown else ""
-    return "\n".join(lines) + tail + FOOTER
+    if total > shown:
+        parts += ["", f"…и ещё {total - shown} — в каталоге (кнопка ниже)"]
+    return "\n".join(parts) + FOOTER
+
+
+def render_pin_digest(rows: list[dict], days: int, now: Optional[datetime] = None,
+                      max_items: int = 40) -> str:
+    """Полный текст закреплённого поста: шапка со штампом + тело.
+
+    Штамп «обновлено» — время ПОСЛЕДНЕЙ правки состава (не тикает сам:
+    правки только при изменении списка, см. _digest_body). rows —
+    recent_channel_posts (свежие сверху, posted+closed), группы по дню МСК.
+    """
+    now = now or datetime.now(_MSK)
+    head = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M"))
+    return head + "\n\n" + _digest_body(rows, now, max_items)
 
 
 def pin_digest_keyboard(app_url: str) -> Optional[InlineKeyboardMarkup]:
@@ -213,11 +225,17 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     app_url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
 
     rows = db.recent_channel_posts(days=days)
-    text = render_pin_digest(rows, days=days, max_items=max_items)
+    now = datetime.now(_MSK)
+    # хеш — по ТЕЛУ без штампа времени: правка поста только при изменении
+    # состава (новая вакансия/закрытие/удаление/снятие устаревшего), а не
+    # каждую проверку монитора ради «обновлено 03:28»
+    body = _digest_body(rows, now, max_items=max_items)
     markup = pin_digest_keyboard(app_url)
-    digest = _content_hash(text, app_url)
+    digest = _content_hash(body, app_url)
     if db.get_setting(KEY_HASH, "") == digest:
-        return True  # содержимое не менялось — edit не нужен
+        return True  # состав не менялся — edit не нужен
+    text = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M")) \
+        + "\n\n" + body
 
     msg_id = 0
     raw = (db.get_setting(KEY_MSG_ID, "") or "").strip()
@@ -234,6 +252,15 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
             log.info("Закреплённый дайджест обновлён (пост %s): %d вакансий",
                      msg_id, len(rows))
             return True
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e).lower():
+                # состав в посте уже тот же (например, хеш писала прошлая
+                # версия кода) — просто догоняем хеш, БЕЗ пересоздания:
+                # иначе получили бы дубль поста
+                db.set_setting(KEY_HASH, digest)
+                return True
+            log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
+                        msg_id, e)
         except Exception as e:  # noqa: BLE001 — пост мог быть удалён руками
             log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
                         msg_id, e)

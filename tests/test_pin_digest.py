@@ -18,8 +18,8 @@ from app.config import Config  # noqa: E402
 from app.db import Database  # noqa: E402
 from app.parsing import vacancy_to_payload  # noqa: E402
 from app.pin_digest import (  # noqa: E402
-    KEY_HASH, KEY_MSG_ID, pin_digest_keyboard, refresh_pin_digest,
-    render_pin_digest,
+    KEY_HASH, KEY_MSG_ID, _digest_body, pin_digest_keyboard,
+    refresh_pin_digest, render_pin_digest,
 )
 from app.textparse import parse_vacancy_text  # noqa: E402
 
@@ -130,6 +130,21 @@ def test_keyboard_button():
     assert pin_digest_keyboard("") is None
 
 
+def test_hash_ignores_stamp():
+    """Хеш — по телу без штампа «обновлено»: проходы монитора (другая
+    минута) НЕ дёргают edit поста — правка только при смене состава."""
+    from datetime import datetime, timedelta, timezone
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    rows = db.recent_channel_posts(days=5)
+    t1 = datetime(2026, 12, 16, 3, 0, tzinfo=timezone.utc)
+    t2 = t1 + timedelta(hours=2)   # та же дата: «Сегодня/Вчера» не едут
+    assert _digest_body(rows, t1) == _digest_body(rows, t2)  # тело стабильно
+    # а штамп в шапке — тикает (но в хеш не входит)
+    assert render_pin_digest(rows, 5, now=t1) != render_pin_digest(rows, 5, now=t2)
+
+
 def test_refresh_flow_create_edit_recreate():
     db, _ = _mk_db()
     _job(db, 1, "Senior Media Buyer")
@@ -173,6 +188,32 @@ def test_refresh_disabled_without_channel():
     cfg = Config(pin_digest_channel="", gwvaki_app_url=APP_URL)
     assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is False
     assert not bot.sent and not bot.edits
+
+
+def test_refresh_not_modified_no_duplicate():
+    """«message is not modified» (состав уже тот же, хеш от старой версии
+    кода) — успех без пересоздания: дубль поста в канале недопустим."""
+    from aiogram.exceptions import TelegramBadRequest
+
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot, cfg = FakeBot(), CFG()
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+
+    # хеш «прошлой версии» — не совпадает с новым, но пост уже актуален
+    db.set_setting(KEY_HASH, "stale-hash-of-old-format")
+
+    class _NM(FakeBot):
+        async def edit_message_text(self, text, chat_id, message_id, **kw):
+            raise TelegramBadRequest(
+                method="editMessageText", message="Bad Request: message is not modified")
+
+    bot2 = _NM()
+    bot2.sent, bot2.pins = bot.sent, bot.pins
+    assert asyncio.run(refresh_pin_digest(bot2, cfg, db)) is True
+    assert len(bot2.sent) == 1                     # дубля нет — не создавали
+    assert db.get_setting(KEY_HASH, "") != "stale-hash-of-old-format"
 
 
 def test_post_link_backfill():
