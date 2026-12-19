@@ -47,7 +47,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .cards import render_classic_html
 from .parsing import (
-    clean_title, repair_counter_title, vacancy_from_payload, vacancy_to_payload,
+    clean_title, repair_counter_title, repair_stamp_title,
+    vacancy_from_payload, vacancy_to_payload,
 )
 
 # Services НЕ импортируем на уровне модуля: services.py тянет monitor.py,
@@ -395,12 +396,21 @@ async def publish_job(job_id: int, services) -> str:
     v = vacancy_from_payload(job.get("payload") or "")
     if v is None:
         return "nopayload"
-    # Старые payload'ы (до 02.12) несли служебный заголовок канала-источника
-    # («2696 #Вакансия #теги», «#media_buyer») — настоящее название должности
-    # первой строкой описания. Чиним и сохраняем обратно: заголовок в БД
-    # читает и вечерний дайджест, и «Закрыть вакансию» (правка поста).
-    if repair_counter_title(v):
-        db.update_job_parsed(job_id, title=v.title)
+    # Старые payload'ы несут служебные заголовки: счётчики каналов-источников
+    # (до 02.12: «2696 #Вакансия #теги», «#media_buyer» — название должности
+    # первой строкой описания) и отраслевые штампы (19.12: «IGAMING» в
+    # заголовке, должность — в компании). Чиним и сохраняем обратно:
+    # заголовок в БД читает и вечерний дайджест, и «Закрыть вакансию».
+    if repair_counter_title(v) or repair_stamp_title(v):
+        # update_job_parsed с дефолтами стёр бы company/salary/tg_contacts
+        # строки — передаём всё явно, из отремонтированной вакансии
+        try:
+            contacts = json.loads(job.get("tg_contacts") or "[]")
+        except ValueError:
+            contacts = []
+        db.update_job_parsed(
+            job_id, title=v.title, company=v.company, salary=v.salary,
+            tg_contacts=contacts)
         db.save_moderation(job_id, vacancy_to_payload(v),
                            mod_status=(job.get("mod_status") or "queue"))
         log.info("job %s: служебный заголовок источника заменён на «%s»",

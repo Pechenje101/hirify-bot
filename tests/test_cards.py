@@ -514,3 +514,30 @@ def test_no_source_label_in_manual_and_channel_cards():
     # 3) раздел hirify подпись сохраняет (категория, не источник)
     v3 = parse_vacancy_text(text, feed_key="remote", feed_label="🏠 Удалёнка")
     assert "Удалёнка" in render_rich_html(v3)
+
+
+# ------------------------------------------- чистка подводок и хвост (19.12)
+def test_clean_title_strips_lead_words_and_trailing_punct():
+    from app.parsing import clean_title
+
+    assert clean_title("Ищу Promo Manager") == "Promo Manager"
+    assert clean_title("Вакансия Senior CRM Manager (iGaming)") == \
+        "Senior CRM Manager (iGaming)"
+    assert clean_title("🚀 Ищем Senior PSP Reconciliation Officer") == \
+        "Senior PSP Reconciliation Officer"
+    assert clean_title("Ищем в команду Media Buyer FB (iGaming)") == \
+        "Media Buyer FB (iGaming)"
+    assert clean_title("Perfomance Marketing Manager;") == \
+        "Perfomance Marketing Manager"
+    assert clean_title("Business Development Manager (Forex & CFD):") == \
+        "Business Development Manager (Forex & CFD)"
+    assert clean_title("#vacancy #вакансия Режиссёр / Креативный лид") == \
+        "Режиссёр / Креативный лид"
+
+
+def test_clean_title_keeps_hiring_manager():
+    # «Hiring Manager» — настоящая должность: слово hiring подводкой не чистим
+    from app.parsing import clean_title
+
+    assert clean_title("Hiring Manager") == "Hiring Manager"
+    assert clean_title("Head of Hiring") == "Head of Hiring"

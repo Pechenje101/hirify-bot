@@ -38,7 +38,9 @@ from .parsing import (
     Vacancy,
     detect_work_format,
     is_counter_line as _is_counter_line,
+    is_industry_stamp,
     list_items_after as _list_items_after,
+    looks_like_position,
 )
 
 # ---------------------------------------------------------------- числa
@@ -197,9 +199,16 @@ def _is_header_like(line: str) -> bool:
 
 
 def _split_title_company(header: str) -> tuple[str, str]:
-    """«Senior Solidity | ChainX Labs» → («Senior Solidity», «ChainX Labs»)."""
+    """«Senior Solidity | ChainX Labs» → («Senior Solidity», «ChainX Labs»).
+
+    Бегущие строки источников: «IGAMING | MIDDLE+ / SENIOR DATA ENGINEER» —
+    слева отраслевой штамп, справа должность: части меняем местами, штамп
+    не компания и не должность (правка 19.12, жалоба владельца витрины).
+    """
     parts = [p.strip() for p in _HEADER_SPLIT_RE.split(header) if p.strip()]
     if len(parts) >= 2 and not _TITLE_STOP_RE.search(parts[1]) and len(parts[1]) <= 40:
+        if is_industry_stamp(parts[0]) and looks_like_position(parts[1]):
+            return parts[1], ""
         return parts[0], parts[1]
     return header, ""
 
@@ -410,6 +419,11 @@ def parse_vacancy_text(
             if _is_counter_line(ln):
                 desc_lines[i] = ""
                 continue
+            # голый отраслевой штамп отдельной строкой («IGAMING») — не
+            # название: должность живёт на следующей строке (правка 19.12)
+            if is_industry_stamp(ln):
+                desc_lines[i] = ""
+                continue
             if _is_header_like(ln):
                 t, c = _split_title_company(ln)
                 title, company = t or title, c or company
@@ -429,10 +443,13 @@ def parse_vacancy_text(
             company = m.group(1).strip().rstrip(",.")[:40]
 
     if not title:
-        # фолбэк: первые слова первой содержательной строки — счётчики и прочую
-        # служебную шелуху пропускаем, чтобы карточка не называлась «2696»
+        # фолбэк: первые слова первой содержательной строки — счётчики, штампы
+        # и прочую служебную шелуху пропускаем, чтобы карточка не называлась
+        # «2696» или «IGAMING»
         first = next(
-            (ln for ln in lines if ln.strip() and not _is_counter_line(ln)), "")
+            (ln for ln in lines
+             if ln.strip() and not _is_counter_line(ln)
+             and not is_industry_stamp(ln)), "")
         title = first.strip()[:60].rstrip(" ,;:-|") or "Вакансия"
 
     # 4) зарплата / формат / грейд / занятость / скиллы / контакты

@@ -629,10 +629,19 @@ _EDGE_NOISE = (
     "\u2600-\u27BF"           # ✅ ⚡ ☑ ➡ ✨
     "\u2B00-\u2BFF"           # ⭐ ⭕ ⬅
     "\uFE0F\u200D"            # variation selector, ZWJ-последовательности
-    " \t|•●○▪▫◾◆◇▸▶→»«—–\\-·:,.!*_~"
+    " \t|•●○▪▫◾◆◇▸▶→»«—–\\-·:,.!*_~;?"   # ; и ? — правка 19.12: «…Manager;»
 )
 _LEAD_NOISE_RE = re.compile(f"^[{_EDGE_NOISE}]+")
 _TAIL_NOISE_RE = re.compile(f"[{_EDGE_NOISE}]+$")
+# подводки-«ищем» в начале заголовка («Ищем Lead Product Manager…»,
+# «Вакансия Senior CRM Manager», «🔥 Ищем в команду Media Buyer…») — не часть
+# названия должности; срезаем на показе, как эмодзи и хэштег-хвосты (19.12).
+# БЕЗ «hiring»: «Hiring Manager» — настоящая должность, а не подводка.
+_LEAD_NOISE_WORDS_RE = re.compile(
+    r"(?i)^(?:ищу|ищем|ищет|искать|вакансия|вакансии|вакансію|требуется|"
+    r"требуются|нужен|нужна|нужно|срочно|в\s+команду|в\s+штат|"
+    r"vacancy|vacancies)\b[\s:—–-]*"
+)
 _TAG_PUNCT = ".,!?:;*_~"
 # хэштеги-«обобщения»: когда заголовок целиком из тегов — пропускаем
 _GENERIC_TAGS = frozenset((
@@ -749,12 +758,95 @@ def repair_counter_title(v: "Vacancy") -> bool:
     return False
 
 
+# ---------------------------------------------------------------- штампы индустрии
+
+# Отраслевые штампы каналов-источников: посты вида «IGAMING | MIDDLE+ /
+# SENIOR DATA ENGINEER» — сплит заголовка уносит индустрию в title, а
+# должность — в company. Читатель витрины видит в шапке «IGAMING» и только
+# в подстроке — настоящую должность (жалоба владельца 19.12). Полное
+# совпадение после нормализации: «BETTING TRADER» и «Casino Product
+# Manager» — настоящие должности, штампом не считаются.
+_INDUSTRY_STAMPS = frozenset((
+    "igaming", "i-gaming", "betting", "gambling", "casino", "gaming",
+    "crypto", "cryptocurrency", "web3", "forex", "fintech", "affiliate",
+    "affiliates", "cpa", "lottery", "покер", "казино",
+))
+
+# Признак «это должность»: роль или грейд в любой форме. Нужно, чтобы
+# отличить компанию-должность («MIDDLE+ / SENIOR DATA ENGINEER») от
+# компании-бренда («ChainX Labs») при ремонте штампов.
+_POSITION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"engineer|developer|manager|analyst|designer|architect|specialist|"
+    r"administrator|coordinator|consultant|recruiter|marketer|trader|"
+    r"officer|buyer|writer|copywriter|editor|producer|director|owner|"
+    r"partner|accountant|support|qa|devops|sre|seo|cto|ceo|cmo|cfo|hr|"
+    r"senior|middle|junior|lead|head|intern|trainee|"
+    r"инженер|разработчик|менеджер|аналитик|дизайнер|специалист|"
+    r"администратор|координатор|консультант|рекрутер|маркетолог|трейдер|"
+    r"директор|руководитель|начальник|стаж[её]р|бухгалтер|агент|помощник|"
+    r"должность|позиция|вакансия"
+    r")\b"
+)
+
+
+def is_industry_stamp(s: str) -> bool:
+    """Строка — отраслевой штамп («IGAMING», «BETTING»), не должность.
+
+    Нормализация: регистр, пробелы, пунктуация по краям. Двухсловные
+    названия с ролью («BETTING TRADER») штампом не бывают — их не трогаем.
+    """
+    t = " ".join((s or "").lower().split()).strip(_TAG_PUNCT + " .,:;!?-—–|№")
+    return bool(t) and t in _INDUSTRY_STAMPS
+
+
+def looks_like_position(s: str) -> bool:
+    """Есть ли в строке слово роли/грейда — похоже ли на название должности."""
+    return bool(_POSITION_RE.search(s or ""))
+
+
+def repair_stamp_title(v: "Vacancy") -> bool:
+    """Чинит Vacancy с отраслевым штампом вместо должности (правка 19.12).
+
+    Посты-«бегущие строки» источников («IGAMING | MIDDLE+ / SENIOR DATA
+    ENGINEER») после сплита несут индустрию в заголовке, а должность — в
+    компании. Здесь должность возвращается в заголовок, штамп уходит
+    (индустрия и так видна из канала/витрины). Если компания не похожа на
+    должность, пробуем первые строки описания — голый штамп отдельной
+    строкой, должность — следующей.
+
+    True — заголовок заменён; False — чинить нечего (заголовок нормальный).
+    """
+    t = clean_title(v.title or "")
+    if not t or not is_industry_stamp(t):
+        return False
+    cand = clean_title(v.company or "")
+    if cand and looks_like_position(cand):
+        v.title, v.company = cand, ""
+        return True
+    # должность могла остаться первой содержательной строкой описания
+    lines = (v.description or "").split("\n")
+    for i, ln in enumerate(lines[:5]):
+        s = clean_title(ln)
+        if not s or is_industry_stamp(s):
+            continue
+        if (looks_like_position(s) and 0 < len(s) <= 90
+                and not re.search(r"[.!?](\s|$)", s[:-1] or s)):
+            v.title = s
+            del lines[i]
+            v.description = "\n".join(lines).strip()
+            return True
+    return False
+
+
 def clean_title(title: str) -> str:
     """Заголовок для показа в карточке: без эмодзи/пуль по краям и без
     хэштег-хвостов источника.
 
     «📃Senior Product Manager» → «Senior Product Manager»;
     «Senior Dev #Web3 #Crypto» → «Senior Dev»;
+    «Ищем Lead Product Manager…» → «Lead Product Manager…» (подводка 19.12);
+    «Perfomance Marketing Manager;» → «Perfomance Marketing Manager»;
     «#Вакансия #MediaBuyer #TeamLead» → «MediaBuyer» (первый содержательный
     тег). Кавычки, скобки, «+», «/», внутренние эмодзи — не трогаем.
     Служебный счётчик канала («2696 #Вакансия #headOfSupport …», правка 02.12)
@@ -792,6 +884,7 @@ def clean_title(title: str) -> str:
     while prev != t:
         prev = t
         t = _LEAD_NOISE_RE.sub("", t)
+        t = _LEAD_NOISE_WORDS_RE.sub("", t)
         t = _TAIL_NOISE_RE.sub("", t)
         t = " ".join(t.split())
     # заголовок из цифр и разделителей без единой буквы («2696», «2696/97») —

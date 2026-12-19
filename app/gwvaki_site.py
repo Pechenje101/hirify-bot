@@ -29,7 +29,14 @@ import httpx
 from .config import parse_feeds, parse_group_sources, parse_tg_channels
 from .db import Database
 from .moderation import NEW_POST_CHANNEL_NAME
-from .parsing import Vacancy, vacancy_from_payload
+from .parsing import (
+    Vacancy,
+    clean_title,
+    is_industry_stamp,
+    repair_counter_title,
+    repair_stamp_title,
+    vacancy_from_payload,
+)
 
 log = logging.getLogger(__name__)
 
@@ -86,12 +93,23 @@ def _job_card(row: dict, v: Vacancy, channel: str) -> dict:
     description = (v.description or "").strip()
     if len(description) > MAX_DESCRIPTION_CHARS:
         description = description[:MAX_DESCRIPTION_CHARS] + "…"
+    # ЧИСТЫЙ заголовок для витрины (правка 19.12): как в телеграм-карточках —
+    # clean_title срезает эмодзи-маркеры, хэштег-хвосты и подводки («Ищем…»,
+    # «Вакансия…»). Штамп индустрии без должности не показываем: честное
+    # «Вакансия» лучше, чем «IGAMING» в шапке (жалоба владельца 19.12).
+    title = clean_title(v.title or row.get("title") or "")
+    if is_industry_stamp(title):
+        title = ""
+    # company — с фолбэком на колонки jobs: у ТГ-вакансий её может не быть
+    # в payload (парсер текста кладёт компанию только в БД). После ремонта
+    # штампа должность уезжает в title — прячем дубль из колонки
+    company = (v.company or row.get("company") or "").strip()
+    if company and company.lower().split() == title.lower().split():
+        company = ""
     return {
         "id": row["job_id"],
-        "title": (v.title or row.get("title") or "Вакансия").strip(),
-        # company/salary — с фолбэком на колонки jobs: у ТГ-вакансий их может
-        # не быть в payload (парсер текста кладёт компанию только в БД)
-        "company": (v.company or row.get("company") or "").strip(),
+        "title": title or "Вакансия",
+        "company": company,
         "salary": (v.salary or row.get("salary") or "").strip(),
         "work_format": (v.work_format or "").strip(),
         "employment_type": (v.employment_type or "").strip(),
@@ -137,6 +155,12 @@ def build_jobs(db: Database, now: Optional[datetime] = None) -> list[dict]:
         if v is None:
             log.warning("jobs.json: job %s без payload — пропущен", row.get("job_id"))
             continue
+        # старые payload'ы несут служебные заголовки: счётчики каналов
+        # («2696 #Вакансия…») и отраслевые штампы («IGAMING» вместо
+        # должности). Чиним и для витрины — как это делает модерация при
+        # публикации: читатель видит должность, а не штамп источника
+        repair_counter_title(v)
+        repair_stamp_title(v)
         cards.append(_job_card(row, v, channel))
     cards.sort(key=lambda c: c["posted_at"], reverse=True)
     return cards

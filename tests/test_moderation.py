@@ -668,6 +668,37 @@ def test_repair_counter_title_fixes_old_payload():
     assert ok.title == before and "Senior Solidity" in ok.title
 
 
+def test_repair_stamp_title_returns_position():
+    """Штамп индустрии в заголовке («IGAMING») — должность возвращается из
+    компании; без должности в компании — из первой строки описания."""
+    from app.parsing import repair_stamp_title
+
+    # живой кейс 19.12: СТАРЫЙ payload (до правки textparse) — сплит
+    # «IGAMING | MIDDLE+ / SENIOR DATA ENGINEER» унёс должность в company
+    v = parse_vacancy_text("IGAMING | MIDDLE+ / SENIOR DATA ENGINEER\n"
+                           "Remote; компенсация по итогам.\nПисать: @hr_x")
+    v.title, v.company = "IGAMING", "MIDDLE+ / SENIOR DATA ENGINEER"
+    assert repair_stamp_title(v) is True
+    assert v.title == "MIDDLE+ / SENIOR DATA ENGINEER"
+    assert v.company == ""
+    # повторно чинить нечего
+    assert repair_stamp_title(v) is False
+
+    # голый штамп в заголовке, должность — первой строкой описания
+    v2 = parse_vacancy_text("CRYPTO\nMiddle Backend (Go)\nУдалённо. Писать: @hr_y")
+    assert v2.title == "Middle Backend (Go)"   # textparse уже не берёт штамп
+    v2.title = "CRYPTO"                        # старый payload: штамп остался
+    v2.description = "Middle Backend (Go)\nУдалённо. Писать: @hr_y"
+    assert repair_stamp_title(v2) is True
+    assert v2.title == "Middle Backend (Go)"
+    assert "Middle Backend (Go)" not in v2.description
+
+    # нормальный заголовок — не трогаем (слово индустрии внутри должности)
+    ok = parse_vacancy_text("BETTING TRADER\nКонтроль линии. Писать: @hr_z")
+    assert repair_stamp_title(ok) is False
+    assert ok.title == "BETTING TRADER"
+
+
 def test_publish_job_repairs_counter_title():
     """Публикация старой очереди со счётчиком: пост в канал выходит с
     настоящим названием, заголовок и payload в БД обновлены (дайджест

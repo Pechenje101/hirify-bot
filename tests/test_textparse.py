@@ -270,3 +270,45 @@ def test_autodetect_ignores_cookie_and_seeker():
     seeker = ("Привет! Ищу работу middle Python разработчиком, удалённо, "
               "опыт 4 года, стек Django/FastAPI, готов обсудить вакансии.")
     assert not looks_like_vacancy(seeker)
+
+
+# ------------------------------------------------ отраслевые штампы (19.12)
+# Посты-«бегущие строки» источников: «IGAMING | MIDDLE+ / SENIOR DATA
+# ENGINEER» — индустрия до разделителя, должность после. Голый штамп
+# отдельной строкой — тоже не название. Слово индустрии ВНУТРИ должности
+# («BETTING TRADER») штампом не считается.
+
+STAMP_POST = (
+    "IGAMING | MIDDLE+ / SENIOR DATA ENGINEER\n"
+    "Remote, Full-time; рассматривают кандидатов за пределами РФ.\n"
+    "Продукт: аналитическая компания, платформа данных DataHub.\n"
+    "Must Have: от 3 лет опыта, SQL, Kafka. Писать: @hr_stamp"
+)
+
+
+def test_industry_stamp_header_swaps_title_and_company():
+    v = parse_vacancy_text(STAMP_POST)
+    assert v.title == "MIDDLE+ / SENIOR DATA ENGINEER"   # должность, не «IGAMING»
+    assert v.company == ""                # штамп — не компания
+    assert "IGAMING" not in v.description  # строка-шапка ушла целиком
+    assert v.grade == "Senior"
+
+
+def test_bare_stamp_first_line_is_not_a_title():
+    v = parse_vacancy_text(
+        "BETTING\n"
+        "Sports Trader\n"
+        "Удалённо, контроль линии в лайве. Писать: @hr_b"
+    )
+    assert v.title == "Sports Trader"
+    assert "BETTING" not in v.title
+    assert "BETTING" not in v.description
+
+
+def test_industry_word_inside_title_is_not_a_stamp():
+    # слово индустрии внутри настоящей должности — не штамп, не трогаем
+    v = parse_vacancy_text("BETTING TRADER\nКонтроль линии в лайве. Писать: @hr_t")
+    assert v.title == "BETTING TRADER"
+    v2 = parse_vacancy_text(
+        "Affiliate Manager (Betting & Casino)\nОпыт от года. Писать: @hr_a")
+    assert v2.title == "Affiliate Manager (Betting & Casino)"

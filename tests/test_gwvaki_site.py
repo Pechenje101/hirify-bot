@@ -199,3 +199,41 @@ def test_push_via_contents_api(monkeypatch):
     cfg = Config(gwvaki_jobs_token="pat", gwvaki_jobs_repo="o/r")
     assert asyncio.run(push_jobs_json(cfg, db)) is True
     assert calls["put"] == 2 and calls["get"] >= 2  # ретрай после 409 был
+
+
+def test_export_repairs_stamp_and_cleans_title():
+    """Витрина показывает должность, а не отраслевой штамп («IGAMING»),
+    и чистые заголовки — без эмодзи-маркеров и подводок «Ищем…» (19.12).
+
+    Штамп приходит СТАРЫМ payload'ом (сплит до правки textparse уносил
+    должность в company) — экспорт обязан вернуть её в заголовок и спрятать
+    дубль из колонки company."""
+    tmp = tempfile.mkdtemp()
+    db = Database(str(Path(tmp) / "t.db"))
+    v = parse_vacancy_text(
+        "IGAMING | MIDDLE+ / SENIOR DATA ENGINEER\n"
+        "Remote; компенсация по итогам интервью.\nПисать: @hr_stamp")
+    v.job_id = 202
+    # старый payload: штамп в title, должность — в company
+    v.title, v.company = "IGAMING", "MIDDLE+ / SENIOR DATA ENGINEER"
+    db.add_job(202, "slug", "https://hirify.me/jobs/slug",
+               title=v.title, company=v.company, salary=v.salary)
+    db.save_moderation(202, vacancy_to_payload(v))
+    _posted(db, 202, 55)
+
+    noisy = parse_vacancy_text(
+        "🚀 Ищем в команду Media Buyer FB (iGaming)\n"
+        "Обязанности: закуп трафика. Писать: @hr_noisy")
+    noisy.job_id = 203
+    db.add_job(203, "slug2", "https://hirify.me/jobs/slug2",
+               title=noisy.title, company=noisy.company, salary=noisy.salary)
+    db.save_moderation(203, vacancy_to_payload(noisy))
+    _posted(db, 203, 56)
+
+    cards = build_jobs(db)
+    by_id = {c["id"]: c for c in cards}
+    stamp = by_id[202]
+    assert stamp["title"] == "MIDDLE+ / SENIOR DATA ENGINEER"
+    assert stamp["company"] == ""      # дубль должности из колонки скрыт
+    assert by_id[203]["title"] == "Media Buyer FB (iGaming)"
+    db.close()
