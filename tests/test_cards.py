@@ -541,3 +541,14 @@ def test_clean_title_keeps_hiring_manager():
 
     assert clean_title("Hiring Manager") == "Hiring Manager"
     assert clean_title("Head of Hiring") == "Head of Hiring"
+
+
+def test_clean_title_strips_dangling_preposition():
+    # висячий предлог в конце — след обрезки длинной строки; «of» внутри
+    # фразы («Head of Analytics») — нормальная часть названия, не хвост
+    from app.parsing import clean_title
+
+    assert clean_title("Business Development Manager (B2B Sales / Hunter) в") == \
+        "Business Development Manager (B2B Sales / Hunter)"
+    assert clean_title("Senior Dev #Web3 в") == "Senior Dev"
+    assert clean_title("Head of Analytics") == "Head of Analytics"

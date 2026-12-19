@@ -839,6 +839,33 @@ def repair_stamp_title(v: "Vacancy") -> bool:
     return False
 
 
+# висячий предлог в конце заголовка — всегда след обрезки длинной строки:
+# настоящее название должности на предлоге не кончается
+_TAIL_PREPS = frozenset((
+    "в", "и", "с", "со", "на", "от", "до", "для", "при", "или", "об", "без",
+    "to", "of", "and", "in", "for", "or", "on", "at", "a", "the", "with",
+))
+
+
+def clip_title(text: str, cap: int) -> str:
+    """Обрезка длинного заголовка по границе слова, без висячего предлога.
+
+    Жёсткий [:60]/[:90] парсера резал посреди слова: «…(B2B Sales / Hunter)
+    в меж» (хвост «международную») — в шапке карточки огрызок выглядит
+    обрывом (семейство кривых тайтлов, жалоба 19.12). Режем до последнего
+    целого слова, затем срезаем предлоги-хвосты («…Hunter) в» → «…Hunter)»)."""
+    s = (text or "").strip()
+    if len(s) > cap:
+        cut = s[:cap]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut
+    words = s.split()
+    while len(words) > 1 and words[-1].lower().strip(_TAG_PUNCT) in _TAIL_PREPS:
+        words.pop()
+    return " ".join(words).rstrip(" ,;:-|(")
+
+
 def clean_title(title: str) -> str:
     """Заголовок для показа в карточке: без эмодзи/пуль по краям и без
     хэштег-хвостов источника.
@@ -847,6 +874,7 @@ def clean_title(title: str) -> str:
     «Senior Dev #Web3 #Crypto» → «Senior Dev»;
     «Ищем Lead Product Manager…» → «Lead Product Manager…» (подводка 19.12);
     «Perfomance Marketing Manager;» → «Perfomance Marketing Manager»;
+    «…Sales / Hunter) в» → «…Sales / Hunter)» (висячий предлог — след обрезки);
     «#Вакансия #MediaBuyer #TeamLead» → «MediaBuyer» (первый содержательный
     тег). Кавычки, скобки, «+», «/», внутренние эмодзи — не трогаем.
     Служебный счётчик канала («2696 #Вакансия #headOfSupport …», правка 02.12)
@@ -875,7 +903,10 @@ def clean_title(title: str) -> str:
         tags = [w.lstrip("#").strip(_TAG_PUNCT) for w in words]
         specific = [t for t in tags if t.lower() not in _GENERIC_TAGS]
         return (specific[0] if specific else (tags[0] if tags and tags[0] else raw))
-    while len(words) > 1 and words[-1].startswith("#"):
+    # хвост: хэштеги источника и висячие предлоги вперемешку («…Dev #Web3 в»)
+    while len(words) > 1 and (
+            words[-1].startswith("#")
+            or words[-1].lower().strip(_TAG_PUNCT) in _TAIL_PREPS):
         words.pop()
     while len(words) > 1 and words[0].startswith("#"):
         words.pop(0)

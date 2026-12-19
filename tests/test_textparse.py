@@ -312,3 +312,13 @@ def test_industry_word_inside_title_is_not_a_stamp():
     v2 = parse_vacancy_text(
         "Affiliate Manager (Betting & Casino)\nОпыт от года. Писать: @hr_a")
     assert v2.title == "Affiliate Manager (Betting & Casino)"
+
+
+def test_long_first_line_cut_at_word_boundary():
+    # длинная первая строка: старый [:60] резал посреди слова («…Hunter) в
+    # меж» — огрызок «международную»); теперь по границе слова и без
+    # висячего предлога
+    line = ("Ищем Business Development Manager (B2B Sales / Hunter) в "
+            "международную FinTech-компанию с офисом в Лимасоле")
+    v = parse_vacancy_text(line + "\nОбязанности: продажи B2B.\nПисать: @hr_long")
+    assert v.title == "Ищем Business Development Manager (B2B Sales / Hunter)"

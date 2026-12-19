@@ -36,6 +36,7 @@ from .parsing import (
     TG_USER_RE,
     TGContact,
     Vacancy,
+    clip_title,
     detect_work_format,
     is_counter_line as _is_counter_line,
     is_industry_stamp,
@@ -384,7 +385,7 @@ def parse_vacancy_text(
             m = rx.match(ln)
             if not m:
                 continue
-            val = m.group(1).strip()[:60]
+            val = clip_title(m.group(1), 60)
             if key == "title" and not title:
                 title = val
             elif key == "company" and not company:
@@ -400,7 +401,7 @@ def parse_vacancy_text(
         first_raw = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
         m = _MD_TITLE_RE.match(first_raw)
         if m:
-            title = (m.group("b") or m.group("h") or "").strip()[:90]
+            title = clip_title(m.group("b") or m.group("h") or "", 90)
             rest = (m.group("rest") or "").strip()
             # «**Название** в команду» → в описании остаётся «в команду»
             for i, ln in enumerate(desc_lines):
@@ -450,7 +451,9 @@ def parse_vacancy_text(
             (ln for ln in lines
              if ln.strip() and not _is_counter_line(ln)
              and not is_industry_stamp(ln)), "")
-        title = first.strip()[:60].rstrip(" ,;:-|") or "Вакансия"
+        # обрезка по границе слова: «…Hunter) в меж» (огрызок «международную»)
+        # в шапке карточки выглядит обрывом посреди слова
+        title = clip_title(first, 60) or "Вакансия"
 
     # 4) зарплата / формат / грейд / занятость / скиллы / контакты
     salary = parse_salary(body)
@@ -477,7 +480,7 @@ def parse_vacancy_text(
         job_id=700_000_000 + digest,  # далеко от реальных id hirify (~1,4 млн)
         slug="card-from-text",
         url="",  # источника-страницы нет; рендеры его не требуют
-        title=title.strip()[:90],
+        title=clip_title(title, 90),
         company=company.strip()[:40],
         salary=salary,
         work_format=work_format,
