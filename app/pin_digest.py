@@ -33,13 +33,34 @@ edit_message_text (вклейка списка в живой текст, фол�
 Пусто PIN_DIGEST_CHANNEL — всё выключено и молчит (каждый проход —
 одна проверка env). Канал недоступен (права сняли) — WARNING, не
 исключение: конвейер публикаций важнее витрины.
+
+СЕРИАЛИЗАЦИЯ (правка 23.12, инцидент «закреп отстал на 4 вакансии»):
+обновления закрепа запускаются СТРЕЛКАМИ после каждой публикации
+(asyncio.create_task в handlers/_mod_*) — при вале публикаций задачи
+идут ПАРАЛЛЕЛЬНО. Гонка на живом ране 23.12: параллельные задачи
+дважды упали на edit (форвард-чтение живого текста у каждого своё,
+копии удаляются конкурентно) → «пост бит» → каждая создала СВОЙ новый
+пост-дайджест (в канале появились фантомные посты, msg_id в БД уехал
+с реального 274 на несуществующий 311), а хеш записался от состава,
+которого в закрепе НЕТ — бот замолчал навсегда: правит несуществующий
+пост. Лечение: (1) модульный asyncio.Lock — refresh_pin_digest строго
+последователен в пределах рана (хук ждёт, потом видит уже свежий хеш
+и уходит молча); (2) пересоздание поста ВСЕГДА с pin_chat_message и
+подтверждением (см. _create_pin_post): создали — закрепили — msg_id в
+БД; (3) edit-«fail» перед пересозданием не верит msg_id слепо: если
+пост реально существует, но edit падает по другой причине (флад),
+лучше НЕ плодить фантомы — пересоздаём только когда пост не читается
+вообще (Post not found/форвард не прошёл), иначе честно ждём следующего
+прохода; (4) пересоздание только одно на вызов.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html as html_mod
 import logging
 import re
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -53,6 +74,25 @@ from .parsing import clean_title
 log = logging.getLogger("hirify.pin_digest")
 
 E = html_mod.escape
+
+# Сериализация обновлений закрепа (правка 23.12): хуки после публикаций
+# гонят refresh_pin_digest параллельно (asyncio.create_task), а при вале
+# публикаций параллельные edit/forward порождали фантомные посты (см.
+# докстринг модуля). Лок живёт НА ТЕКУЩИЙ event loop (в проде он один
+# на процесс — обновления строго подряд; второй пришедший хук под локом
+# перечитает уже свежий хеш и уйдёт молча). WeakKeyDictionary: loop умер
+# (asyncio.run в тестах) — лок уходит с ним, новый loop — новый лок,
+# без «attached to a different loop».
+_LOCKS = weakref.WeakKeyDictionary()
+
+
+def _lock_for_current_loop() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOCKS[loop] = lock
+    return lock
 
 _MSK = timezone(timedelta(hours=3))
 
@@ -334,7 +374,12 @@ async def _read_post_text(bot, cfg, chan: str, msg_id: int) -> Optional[str]:
 async def _edit_pin_post(bot, chan: str, msg_id: int, text: str,
                          markup) -> str:
     """edit_message_text поста дайджеста → 'ok' / 'not_modified' /
-    'too_long' / 'fail' (пост удалён/бит — нужно пересоздание)."""
+    'too_long' / 'not_found' / 'fail'.
+
+    'not_found' — поста в канале НЕТ (удалён/фантомный msg_id из гонки):
+    можно пересоздавать. 'fail' — пост, вероятно, жив (флад/сеть/права),
+    пересоздавать НЕЛЬЗЯ: плодили бы фантомы при каждом чихе.
+    """
     try:
         await bot.edit_message_text(
             text, chat_id=chan, message_id=msg_id,
@@ -348,27 +393,68 @@ async def _edit_pin_post(bot, chan: str, msg_id: int, text: str,
             return "not_modified"
         if "too long" in s:
             return "too_long"
-        log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
-                    msg_id, e)
+        if "not found" in s or "message to edit not found" in s:
+            return "not_found"
+        log.warning("Дайджест-пост %s не редактируется (%s) — попробую "
+                    "ещё раз в следующий проход", msg_id, e)
         return "fail"
-    except Exception as e:  # noqa: BLE001 — пост мог быть удалён руками
-        log.warning("Дайджест-пост %s не редактируется (%s) — создаю заново",
-                    msg_id, e)
+    except Exception as e:  # noqa: BLE001 — сеть/флад: пост мог быть жив
+        log.warning("Дайджест-пост %s не редактируется (%s) — попробую "
+                    "ещё раз в следующий проход", msg_id, e)
         return "fail"
+
+
+async def _create_pin_post(bot, cfg, chan: str, text: str,
+                           markup) -> Optional[int]:
+    """Отправить НОВЫЙ пост-дайджест и ПРИКРЕПИТЬ его. None — не вышло.
+
+    Правка 23.12: создание всегда завершается pin_chat_message — старый
+    код относил закреп некритично (WARNING и всё), из-за чего при падении
+    пина в канале оставался СТАРЫЙ закреп, а БД уже хранила msg_id нового
+    «сироты»: бот молча правил незакреплённый пост, читатель — не видел.
+    Пин не удался — пост удаляем и возвращаем None: лучше один холостой
+    цикл, чем рассинхрон «что в БД» vs «что видит читатель». msg_id
+    пишем в БД ТОЛЬКО от успешно закреплённого поста.
+    """
+    try:
+        m: Message = await bot.send_message(
+            chan, text, parse_mode="HTML",
+            disable_web_page_preview=True, disable_notification=True,
+            reply_markup=markup,
+        )
+    except Exception as e:  # noqa: BLE001 — прав нет: молча ждём
+        log.warning("Дайджест-пост в %s не создан (права?): %s", chan, e)
+        return None
+    try:
+        await bot.pin_chat_message(chan, m.message_id,
+                                   disable_notification=True)
+        return m.message_id
+    except Exception as e:  # noqa: BLE001 — без закрепа пост — сирота
+        log.warning("Новый дайджест-пост %s не закреплён (%s) — удаляю "
+                    "и повторю в следующий проход", m.message_id, e)
+        try:
+            await bot.delete_message(chan, m.message_id)
+        except Exception:  # noqa: BLE001 — уже ушёл
+            pass
+        return None
 
 
 async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     """Синхронизировать закреплённый пост с окном последних N дней.
 
-    Каскад: (1) прочитать живой текст и вклеить в него только свежий
-    список — ручные правки владельца (шапка, подвал, удалённый хвост)
-    переживают обновление; (2) полный шаблон — нет админ-чата/форварда/
-    маркеров списка или вёрстка владельца не влезла в 4096; (3) пост
-    удалён/бит — создать заново и переприкрепить.
+    СТРОГО ПОСЛЕДОВАТЕЛЬНО (лок на процесс, правка 23.12): хуки после
+    публикаций запускают refresh параллельно — гонка порождала фантомные
+    посты. Под локом хеш ПЕРЕЧИТЫВАЕТСЯ: задача, пришедшая второй, видит
+    уже свежий хеш от первой и уходит без единого обращения к Telegram.
 
-    True — пост актуален (создан/отредактирован или совпал хеш). False —
-    выключено (PIN_DIGEST_CHANNEL пуст) или канал недоступен; оба случая
-    НЕ трогают остальной конвейер (витрина, не критический путь).
+    Каскад: (1) прочитать живой текст и вклеить в него только свежий
+    список — ручные правки владельца переживают; (2) полный шаблон —
+    нет админ-чата/форварда/маркеров списка или вёрстка не влезла;
+    (3) пост не найден (удалён руками/фантомный msg_id) — создать заново
+    и переприкрепить. edit 'fail' (флад/сеть) — НЕ пересоздание: ждём.
+
+    True — пост актуален. False — выключено (PIN_DIGEST_CHANNEL пуст)
+    или канал недоступен; оба случая НЕ трогают остальной конвейер.
     """
     chan = (getattr(cfg, "pin_digest_channel", "") or "").strip()
     if not chan:
@@ -377,75 +463,80 @@ async def refresh_pin_digest(bot, cfg, db: Database) -> bool:
     max_items = max(1, int(getattr(cfg, "pin_digest_max_items", 40) or 40))
     link = app_deeplink(cfg)
 
-    rows = db.recent_channel_posts(days=days)
-    now = datetime.now(_MSK)
-    # хеш — по ТЕЛУ без штампа времени и по кнопке: правка поста только при
-    # изменении состава (новая вакансия/закрытие/удаление/снятие устаревшего)
-    # или смене кнопки, а не каждую проверку монитора ради «обновлено 03:28»
-    fresh_list = _digest_list(rows, now, max_items=max_items)
-    body = fresh_list + FOOTER
-    markup = pin_digest_keyboard(link)
-    digest = _content_hash(body, link or "")
-    if db.get_setting(KEY_HASH, "") == digest:
-        return True  # состав не менялся — пост вообще не трогаем:
-        # ручные правки владельца живут, пока список не меняется
-    text = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M")) \
-        + "\n\n" + body
+    async with _lock_for_current_loop():
+        rows = db.recent_channel_posts(days=days)
+        now = datetime.now(_MSK)
+        # хеш — по ТЕЛУ без штампа времени и по кнопке: правка поста только при
+        # изменении состава (новая вакансия/закрытие/удаление/снятие устаревшего)
+        # или смене кнопки, а не каждую проверку монитора ради «обновлено 03:28»
+        fresh_list = _digest_list(rows, now, max_items=max_items)
+        body = fresh_list + FOOTER
+        markup = pin_digest_keyboard(link)
+        digest = _content_hash(body, link or "")
+        if db.get_setting(KEY_HASH, "") == digest:
+            return True  # состав не менялся — пост вообще не трогаем:
+            # ручные правки владельца живут, пока список не меняется
+        text = HEAD_TMPL.format(days=days, stamp=now.strftime("%d.%m, %H:%M")) \
+            + "\n\n" + body
 
-    msg_id = 0
-    raw = (db.get_setting(KEY_MSG_ID, "") or "").strip()
-    if raw.lstrip("-").isdigit():
-        msg_id = int(raw)
-    if msg_id:
-        need_tpl = True  # полный шаблон, если вклейка не удалась?
-        live = await _read_post_text(bot, cfg, chan, msg_id)
-        if live is not None:
-            merged = _merge_pin_text(live, fresh_list)
-            if merged is not None:
-                res = await _edit_pin_post(bot, chan, msg_id,
-                                           _restamp(merged, now), markup)
-                if res in ("ok", "not_modified"):
-                    # not_modified: состав в посте уже тот же (например, хеш
-                    # писала прошлая версия кода) — просто догоняем хеш,
-                    # БЕЗ пересоздания: иначе получили бы дубль поста
-                    db.set_setting(KEY_HASH, digest)
-                    log.info("Дайджест-пост %s обновлён с сохранением вёрстки "
-                             "владельца: %d вакансий", msg_id, len(rows))
-                    return True
-                if res == "too_long":
-                    log.warning("Вёрстка владельца в посте %s не влезла в "
-                                "лимит 4096 — пишу стандартный шаблон", msg_id)
-                else:  # 'fail' — пост удалён/бит: стандартная правка упала бы
-                    need_tpl = False  # так же — сразу пересоздание
+        msg_id = 0
+        raw = (db.get_setting(KEY_MSG_ID, "") or "").strip()
+        if raw.lstrip("-").isdigit():
+            msg_id = int(raw)
+        if msg_id:
+            need_tpl = True  # полный шаблон, если вклейка не удалась?
+            live = await _read_post_text(bot, cfg, chan, msg_id)
+            if live is not None:
+                merged = _merge_pin_text(live, fresh_list)
+                if merged is not None:
+                    res = await _edit_pin_post(bot, chan, msg_id,
+                                               _restamp(merged, now), markup)
+                    if res in ("ok", "not_modified"):
+                        # not_modified: состав в посте уже тот же (например, хеш
+                        # писала прошлая версия кода) — просто догоняем хеш,
+                        # БЕЗ пересоздания: иначе получили бы дубль поста
+                        db.set_setting(KEY_HASH, digest)
+                        log.info("Дайджест-пост %s обновлён с сохранением вёрстки "
+                                 "владельца: %d вакансий", msg_id, len(rows))
+                        return True
+                    if res == "too_long":
+                        log.warning("Вёрстка владельца в посте %s не влезла в "
+                                    "лимит 4096 — пишу стандартный шаблон", msg_id)
+                    elif res == "not_found":
+                        # поста нет (удалён руками или фантомный msg_id из
+                        # прошлой гонки) — пересоздание ниже; шаблон не звать
+                        need_tpl = False
+                    else:  # 'fail' — пост, вероятно, ЖИВ, edit упал (флад/сеть):
+                        # НЕ пересоздаём (иначе фантомы) — следующий проход догонит
+                        return False
+                else:
+                    log.warning("В посте %s не найден список вакансий (владелец "
+                                "переработал вёрстку?) — пишу стандартный шаблон",
+                                msg_id)
             else:
-                log.warning("В посте %s не найден список вакансий (владелец "
-                            "переработал вёрстку?) — пишу стандартный шаблон",
-                            msg_id)
-        if need_tpl:
-            res = await _edit_pin_post(bot, chan, msg_id, text, markup)
-            if res in ("ok", "not_modified"):
-                db.set_setting(KEY_HASH, digest)
-                log.info("Закреплённый дайджест обновлён (пост %s): "
-                         "%d вакансий", msg_id, len(rows))
-                return True
+                # живой текст не прочитан (нет админ-чата/форвард упал) —
+                # пост МОЖЕТ быть жив: полный шаблон через edit, не пересоздание
+                pass
+            if need_tpl:
+                res = await _edit_pin_post(bot, chan, msg_id, text, markup)
+                if res in ("ok", "not_modified"):
+                    db.set_setting(KEY_HASH, digest)
+                    log.info("Закреплённый дайджест обновлён (пост %s): "
+                             "%d вакансий", msg_id, len(rows))
+                    return True
+                if res == "not_found":
+                    need_tpl = False  # к пересозданию ниже
+                else:
+                    return False  # 'fail'/'too_long' на полном шаблоне — ждём
 
-    # создание нового поста (первый запуск / прежний удалён владельцем)
-    try:
-        m: Message = await bot.send_message(
-            chan, text, parse_mode="HTML",
-            disable_web_page_preview=True, disable_notification=True,
-            reply_markup=markup,
-        )
-        db.set_setting(KEY_MSG_ID, str(m.message_id))
+        # создание нового поста: прошлый удалён руками / фантомный msg_id /
+        # первый запуск. Пин обязателен (см. _create_pin_post): без закрепа
+        # пост-сирота не записывается в БД.
+        new_id = await _create_pin_post(bot, cfg, chan, text, markup)
+        if new_id is None:
+            return False  # не создался/не закрепился — повторит следующий проход
+        db.set_setting(KEY_MSG_ID, str(new_id))
         db.set_setting(KEY_HASH, digest)
-        try:
-            await bot.pin_chat_message(chan, m.message_id,
-                                       disable_notification=True)
-        except Exception as e:  # noqa: BLE001 — закреп не критичен
-            log.warning("Не удалось закрепить дайджест-пост: %s", e)
         log.info("Закреплённый дайджест создан в %s (пост %s): %d вакансий",
-                 chan, m.message_id, len(rows))
+                 chan, new_id, len(rows))
         return True
-    except Exception as e:  # noqa: BLE001 — прав нет: молча ждём
-        log.warning("Дайджест-пост в %s не создан (права?): %s", chan, e)
-        return False

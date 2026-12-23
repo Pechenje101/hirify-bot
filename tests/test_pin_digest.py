@@ -61,7 +61,13 @@ class FakeBot:
 
     async def edit_message_text(self, text, chat_id, message_id, **kw):
         if self.fail_edit:
-            raise RuntimeError("message to edit not found")
+            # Telegram на edit несуществующего поста отвечает именно
+            # TelegramBadRequest «message to edit not found» (правка 23.12:
+            # RuntimeError в фейке считался «сетевым сбой» — не пересоздание)
+            from aiogram.exceptions import TelegramBadRequest
+            raise TelegramBadRequest(
+                method="editMessageText",
+                message="Bad Request: message to edit not found")
         self.edits.append((chat_id, message_id, text))
         self.live[message_id] = text
 
@@ -386,3 +392,116 @@ def test_render_uses_post_link_and_skips_linkless():
     assert 'href="https://t.me/gwvaki/7"' in html            # пост в новом
     assert "Deleted Post Job" in html
     assert "https://t.me/gwvaki/0" not in html                # без поста — без ссылки
+
+
+# ------------------------- правка 23.12: гонка и фантомы --------------------
+
+def test_concurrent_refresh_single_edit():
+    """Инцидент 23.12: вал публикаций 15:48–15:52 запустил refresh-хуки
+    ПАРАЛЛЕЛЬНО (asyncio.create_task после каждой публикации) — гонка на
+    edit/форвардах порождала фантомные посты и уезжала msg_id. Теперь
+    refresh сериализован локом: 8 конкурентных вызовов при вале вакансий
+    → ровно ОДИН edit, ни одного лишнего поста, хеш в БД один."""
+    db, _ = _mk_db()
+    bot, cfg = FakeBot(), CFG()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+
+    async def scenario():
+        # хук №1 создаёт пост; далее «вал»: 7 публикаций подряд, их хуки
+        # идут параллельно — как в handlers._mod_done после каждой кнопки
+        await refresh_pin_digest(bot, cfg, db)
+        for i in range(2, 9):
+            _job(db, i, f"Affiliate Manager {i}")
+            _posted(db, i, 100 + i)
+        await asyncio.gather(*[
+            refresh_pin_digest(bot, cfg, db) for _ in range(7)
+        ])
+
+    asyncio.run(scenario())
+    assert len(bot.sent) == 1, "дублей поста быть не должно"
+    assert len(bot.edits) == 1, "грязных конкурентных правок — одна не может быть"
+    assert db.get_setting(KEY_MSG_ID, "") == "501"
+
+
+def test_phantom_msg_id_recreated_and_repinned():
+    """Фантомный msg_id из старой гонки (инцидент: БД хранила 311, поста
+    в канале НЕТ, «Post not found»): refresh обязан создать новый пост,
+    ЗАКРЕПИТЬ его и записать ЕГО msg_id — цикл замыкается, закреп жив."""
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot, cfg = FakeBot(), CFG()
+
+    # симулируем хвост инцидента: msg_id несуществующего поста + «чужой» хеш
+    db.set_setting(KEY_MSG_ID, "311")
+    db.set_setting(KEY_HASH, "phantom-hash")
+    # поста 311 в канале нет → форвард и edit отвечают как настоящий
+    # Telegram: TelegramBadRequest «not found» (RuntimeError = «сеть»,
+    # при нём пересоздание запрещено)
+    class _Phantom(FakeBot):
+        async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
+            from aiogram.exceptions import TelegramBadRequest
+            raise TelegramBadRequest(
+                method="forwardMessage",
+                message="Bad Request: message to forward not found")
+
+        async def edit_message_text(self, text, chat_id, message_id, **kw):
+            from aiogram.exceptions import TelegramBadRequest
+            raise TelegramBadRequest(
+                method="editMessageText",
+                message="Bad Request: message to edit not found")
+
+    bot = _Phantom()
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    assert len(bot.sent) == 1                        # новый пост создан
+    assert bot.pins == [("-100123", 501)]            # и закреплён
+    assert db.get_setting(KEY_MSG_ID, "") == "501"  # msg_id реального поста
+    assert db.get_setting(KEY_HASH, "") != "phantom-hash"
+
+
+def test_edit_fail_no_phantom_recreate():
+    """edit упал по СЕТИ/фладу, но пост жив: пересоздавать НЕЛЬЗЯ — плодили
+    бы фантомные посты при каждом чихе (как в инциденте 23.12). Ждём
+    следующего прохода: ни нового поста, ни перезаписи msg_id/хеша."""
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    bot, cfg = FakeBot(), CFG()
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
+    old_msg = db.get_setting(KEY_MSG_ID, "")
+
+    _job(db, 2, "Affiliate Manager")
+    _posted(db, 2, 22)
+
+    class _Flood(FakeBot):
+        async def edit_message_text(self, text, chat_id, message_id, **kw):
+            raise RuntimeError("Too Many Requests: retry after 3")
+
+    bot2 = _Flood()
+    bot2.sent, bot2.pins, bot2.live = (list(bot.sent), list(bot.pins),
+                                       dict(bot.live))
+    assert asyncio.run(refresh_pin_digest(bot2, cfg, db)) is False
+    assert len(bot2.sent) == 1          # фантомных постов НЕ плодим
+    assert db.get_setting(KEY_MSG_ID, "") == old_msg  # msg_id не уехал
+
+
+def test_unpinned_new_post_not_committed():
+    """Создали пост, но pin_chat_message упал: пост-«сирота» удаляется,
+    msg_id НЕ записывается в БД — не должно быть рассинхрона «в БД одно,
+    в канале другое» (инцидент 23.12: закреп остался старым, БД уже
+    хранила новый msg_id)."""
+    db, _ = _mk_db()
+    _job(db, 1, "Senior Media Buyer")
+    _posted(db, 1, 11)
+    cfg = CFG()
+
+    class _NoPin(FakeBot):
+        async def pin_chat_message(self, chat_id, message_id, **kw):
+            raise RuntimeError("Not enough rights to manage pinned messages")
+
+    bot = _NoPin()
+    assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is False
+    assert db.get_setting(KEY_MSG_ID, "") == ""    # сирота не записан
+    assert db.get_setting(KEY_HASH, "") == ""
+    assert len(bot.deleted) == 1                    # пост-сирота убран из канала
