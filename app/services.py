@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from aiogram import Bot
+
 from .config import Config
 from .db import Database
 from .hirify import HirifyClient
@@ -24,3 +26,9 @@ class Services:
     # None (предложка не выделена) — всё идёт основным ботом, как раньше.
     # Заполняется в start_propose_bot после валидации токена.
     moderation_sender: VacancySender | None = None
+    # Бот мини-аппа @Gwvaki_bot (GWVAKI_APP_TOKEN): персональные уведомления
+    # по подпискам cat_subs (24.12) уходят подписчикам ОТ НЕГО — кнопка
+    # web_app в уведомлении открывает мини-апп этим же ботом. None — бот не
+    # запущен (токен пуст/бит): уведомления выключены, конвейер живёт.
+    # Заполняется в start_gwvaki_bot (main.py) после валидации токена.
+    gwvaki_bot: Bot | None = None

@@ -21,7 +21,7 @@ from .digest import (
     DIGEST_CANDIDATES, DIGEST_DEFAULT, DIGEST_MAX,
     render_digest, selection_keyboard, selection_text, sessions, suggest,
 )
-from .gwvaki_site import push_jobs_json
+from .gwvaki_site import notify_subscribers, push_jobs_json
 from .pin_digest import refresh_pin_digest
 from .hirify import HirifyAutomationError, HirifyRestrictedError
 from .hirify_rest import HirifyApiError, HirifyAuthError, HirifyQuotaError
@@ -192,6 +192,26 @@ async def cmd_test(message: Message, services: Services):
         message.chat.id, demo_vacancy(),
         display=sub["display"] if sub else DEFAULT_DISPLAY,
     )
+
+
+async def notify_on_publish(services: Services, job_id: int) -> int:
+    """Персональные уведомления мини-аппа о свежей публикации (крючок
+    _mod_publish): подписчикам cat_subs, чьи категории/ключевые слова
+    матчат заголовок, — карточка-уведомление от @Gwvaki_bot.
+
+    Бот мини-аппа не запущен (services.gwvaki_bot нет) — молча 0: кнопки
+    онбординга живы, сохранение выбора работает, доставки нет. Ошибка
+    всякой доставки — лог внутри notify_subscribers, не исключение.
+    """
+    gbot = getattr(services, "gwvaki_bot", None)
+    if gbot is None:
+        return 0
+    try:
+        return await notify_subscribers(gbot, services.cfg, services.db, job_id)
+    except Exception as e:  # noqa: BLE001 — уведомления не роняют публикацию
+        log.warning("Уведомления мини-аппа по job %s не разосланы: %s",
+                    job_id, e)
+        return 0
 
 
 async def _card_summary(message: Message, v) -> None:
@@ -929,6 +949,12 @@ async def _mod_publish(cb: CallbackQuery, job_id: int, services: Services) -> No
             # витрина мини-аппа: jobs.json уходит на GitHub Pages; фон, чтобы
             # не задерживать ответ кнопки (исход — в лог, см. gwvaki_site)
             asyncio.create_task(push_jobs_json(services.cfg, services.db))
+            # подписки мини-аппа (24.12): уведомление о свежей публикации —
+            # подписчикам, чьи категории/ключевые слова матчат заголовок;
+            # шлём БОТОМ МИНИ-АППА (кнопка web_app оттуда же), бот конвейера
+            # остаётся транспортным
+            asyncio.create_task(
+                notify_on_publish(services, job_id))
             # и закреплённый дайджест прежнего канала — новая вакансия
             # дописывается в закреп сразу (окно N дней, ссылки на посты)
             asyncio.create_task(

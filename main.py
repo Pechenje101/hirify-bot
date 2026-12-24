@@ -141,7 +141,9 @@ async def run() -> None:
 
     # Бот-вход в мини-апп (@Gwvaki_bot): третий поллинг рядом с propose —
     # кнопку web_app владельцу и юзерам выдаёт он, конвейер не трогает.
-    gwvaki_task = await start_gwvaki_bot(cfg)
+    # С 24.12 он же — персональные уведомления (cat_subs): /start-онбординг
+    # категориями + приём настроек из мини-аппа; БД общая с конвейером.
+    gwvaki_task = await start_gwvaki_bot(cfg, db, services)
 
     # фоновый мониторинг + приём команд
     monitor_task = asyncio.create_task(monitor.run_forever())

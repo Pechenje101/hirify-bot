@@ -15,16 +15,27 @@ GitHub Pages пересобирается. Сеть — httpx (как HirifyRest
 Выключен и молчит: пустой GWVAKI_JOBS_TOKEN (локальная разработка без PAT)
 или пустой канал публикаций (moderation_target) — ошибки не логируем как
 ERROR: сайт — витрина, не критический путь бота.
+
+УВЕДОМЛЕНИЯ ПО ПОДПИСКАМ (24.12): подписки живут в cat_subs (chat_id →
+категории/ключевые слова; выбор — /start в @Gwvaki_bot или экран «Мои
+уведомления» мини-аппа). При публикации вакансии в канал подписчикам,
+чьи категории матчат заголовок, уходит уведомление-карточка ОТ БОТА
+МИНИ-АППА (он уже в личке у подписчика). Матчинг — словарь CATS: порт
+JS-словаря витрины (index.html), категорию решает ТОЛЬКО заголовок —
+ровно как у чипов витрины (заявка владельца 20.12 №3).
 """
 from __future__ import annotations
 
 import base64
+import html
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from .config import parse_feeds, parse_group_sources, parse_tg_channels
 from .db import Database
@@ -271,3 +282,161 @@ async def push_jobs_json(cfg, db: Database) -> bool:
     except Exception as e:  # noqa: BLE001 — витрина не критична для бота
         log.warning("jobs.json: сеть/сборка не прошли: %s", e)
     return False
+
+
+# ---------------------------------------------------------------------------
+# Подписки уведомлений мини-аппа (24.12): категории + матчинг + доставка
+# ---------------------------------------------------------------------------
+
+# Словарь категорий — ПОРТ JS-CATS витрины (gwvaki-jobs/index.html, ревизия
+# «категории по заголовку», правка 20.12). Держать синхронно с витриной:
+# чипы мини-аппа и уведомления решают категорию ОДНИМ правилом, иначе
+# подписчик «Buyer» получал бы не то, что видит на чипе Buyer. Порядок =
+# порядок витрины (топ чипов витрина считает по частоте, подписка — выбор
+# из всего словаря).
+CATS: list[tuple[str, re.Pattern[str]]] = [
+    ("Affiliate", re.compile(r"affiliate|аффил|партнерск|cpa", re.I)),
+    ("Buyer", re.compile(r"buyer|байер|медиаба|арбитраж|traffic|трафик", re.I)),
+    ("CRM", re.compile(r"crm|retention|ретенш|удержан", re.I)),
+    ("Dev", re.compile(
+        r"\bdev(eloper)?\b|\bengineer\b|devops|программ|back.?end|front.?end"
+        r"|full.?stack|инженер|разработчик", re.I)),
+    ("Analytics", re.compile(
+        r"analytic|аналитик|analyst|\bbi\b|\bdata\b|\bsql\b|исследован", re.I)),
+    ("Marketing", re.compile(r"marketing|маркетинг|маркетер|performance|smm", re.I)),
+    ("Product", re.compile(
+        r"\bproduct\b|продуктов|продакт|продукт[- ]?менеджер|продукт[- ]?овнер"
+        r"|project.?manager|проектн", re.I)),
+    ("Payments", re.compile(r"payment|платеж|казнач|treasury|выплат", re.I)),
+    ("Sales", re.compile(r"\bsales\b|продаж", re.I)),
+    ("Design", re.compile(
+        r"design|дизайн|\bui\b|\bux\b|graphic|графич|brand|бренд|creative"
+        r"|креатив", re.I)),
+    ("HR", re.compile(r"\bhr\b|recruit|рекруит|рекрутер|персонал|кадр", re.I)),
+    ("Compliance", re.compile(r"compliance|aml|kyc|комплаенс|risk|риск|legal|юрис", re.I)),
+    ("Account", re.compile(r"account|аккаунт", re.I)),
+    ("Support", re.compile(r"support|саппорт|поддержк|helpdesk", re.I)),
+    ("Content", re.compile(
+        r"copywrit|копирайт|content|контент|writer|автор|редактор|editor", re.I)),
+]
+
+CATS_LABELS: list[str] = [c for c, _ in CATS]
+
+
+def _norm_title(s: str) -> str:
+    """norm() витрины: lower + ё→е (один в один с JS `norm`)."""
+    return (s or "").lower().replace("ё", "е")
+
+
+def job_categories(title: str) -> list[str]:
+    """Категории вакансии по ЗАГОЛОВКУ (как чипы витрины): все совпавшие,
+    в порядке словаря. Пусто — «без категории» (долюбливается к подписчикам
+    только при выборе «все»)."""
+    h = _norm_title(title)
+    if not h:
+        return []
+    return [label for label, rx in CATS if rx.search(h)]
+
+
+def kw_match(title: str, kw: list[str]) -> bool:
+    """Ключевые слова подписчика: AND по заголовку (каждое должно найтись).
+    Пусто — ограничений нет."""
+    if not kw:
+        return True
+    h = _norm_title(title)
+    return all(w.lower().replace("ё", "е") in h for w in kw)
+
+
+def sub_matches(sub: dict, title: str) -> bool:
+    """Подписка matчит вакансию? cats=None — не настраивал (никогда);
+    cats=[] — «все категории»; иначе — пересечение с категориями вакансии."""
+    cats = sub.get("cats")
+    if cats is None:
+        return False
+    if cats == []:
+        # «все»: ключевые слова всё же режут (тонкая настройка поверх всего)
+        return kw_match(title, sub.get("kw") or [])
+    vcats = job_categories(title)
+    return bool(set(cats) & set(vcats)) and kw_match(title, sub.get("kw") or [])
+
+
+def notify_text(card: dict) -> str:
+    """Текст уведомления: жирный заголовок, строка-подпись «компания ·
+    зарплата · категории», ссылка на пост канала."""
+    e = html.escape
+    title = e(card.get("title") or "Вакансия")
+    parts = [p for p in (
+        e(card.get("company") or ""),
+        e(card.get("salary") or ""),
+    ) if p]
+    cats = job_categories(card.get("title") or "")
+    if cats:
+        parts.append(" ".join(f"#{c}" for c in cats))
+    out = f"🎯 <b>{title}</b>"
+    if parts:
+        out += f"\n<i>{' · '.join(parts)}</i>"
+    url = card.get("post_url") or ""
+    if url:
+        out += f'\n\n<a href="{e(url)}">Пост в канале @gwvaki</a>'
+    return out
+
+
+def notify_markup(app_url: str, post_url: str) -> InlineKeyboardMarkup:
+    """Кнопки уведомления: «Откликнуться» (пост/контакт) + «Каталог»
+    (мини-апп). web_app-кнопка требует лички — уведомления только туда
+    и уходят, так что кнопка валидна всегда."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if post_url:
+        rows.append([InlineKeyboardButton(text="📨 Откликнуться", url=post_url)])
+    if app_url:
+        rows.append([InlineKeyboardButton(
+            text="🎲 Больше вакансий", web_app=WebAppInfo(url=app_url))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def notify_subscribers(bot, cfg, db: Database, job_id: int) -> int:
+    """Разослать уведомление о свежеопубликованной вакансии подписчикам
+    мини-аппа (cat_subs). Возвращает число доставленных.
+
+    Вызывается крючком публикации (handlers/_mod_publish) — уже ПОСЛЕ
+    mark_posted, когда chan_msg_id известен (пост в @gwvaki жив: кнопка
+    «Откликнуться» ведёт в него). Карточку собираем как витрину:
+    _job_card от строки БД (тот же clean_title/штамп-ремонт, один рендер).
+    Ошибки доставки (бот заблокирован и пр.) — лог, не исключение.
+    """
+    subs = [s for s in db.cat_subs_all() if s["cats"] is not None]
+    if not subs:
+        return 0
+    row = db.get_job(job_id)
+    if row is None:
+        return 0
+    v = vacancy_from_payload(row.get("payload") or "")
+    if v is None:
+        return 0
+    repair_counter_title(v)
+    repair_stamp_title(v)
+    card = _job_card(row, v, _channel_path())
+    title = card.get("title") or "Вакансия"
+
+    app_url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
+    markup = notify_markup(app_url, card.get("post_url") or "")
+
+    sent = 0
+    for s in subs:
+        if not sub_matches(s, title):
+            continue
+        try:
+            await bot.send_message(
+                chat_id=s["chat_id"], text=notify_text(card), parse_mode="HTML",
+                disable_web_page_preview=True,
+                disable_notification=bool(s.get("muted")),
+                reply_markup=markup,
+            )
+            sent += 1
+        except Exception as e:  # noqa: BLE001 — один чат не роняет рассылку
+            log.warning("Уведомление мини-аппа: чат %s не получил job %s (%s)",
+                        s["chat_id"], job_id, e)
+    if sent:
+        log.info("Уведомления мини-аппа: job %s «%s» → %d подписчикам",
+                 job_id, title[:40], sent)
+    return sent

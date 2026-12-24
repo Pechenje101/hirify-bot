@@ -1,17 +1,23 @@
-"""Пользовательский бот @Gwvaki_bot — вход в мини-апп Gwaki Jobs.
+"""Пользовательский бот @Gwvaki_bot — вход в мини-апп Gwaki Jobs + подписки.
 
-Роль у бота ровно одна: выдать человеку кнопку, открывающую мини-апп
-(GitHub Pages, статика — работает 24/7 сам по себе). Вся логика вакансий
-(источники, парсинг, модерация, публикации в @gwvaki) живёт в основном
-конвейере; этот бот конвейер НЕ трогает и БД не читает.
+Роль бота — вход и ПЕРСОНАЛЬНЫЕ УВЕДОМЛЕНИЯ (24.12):
 
-- /start и любое сообщение в личке → приветствие + inline-кнопка web_app
-  «🎲 Открыть вакансии» (Telegram требует https — GitHub Pages подходит);
-- web_app-кнопка «Вакансии» в меню (☰) КАНАЛА ДИАЛОГА с ботом —
-  set_chat_menu_button без chat_id задаёт её дефолтом для всех чатов бота;
-  БОТ МОЛЧИТ: никаких системных сообщений никуда не шлёт (просьба
-  владельца 16.12: в чатах не должно быть «пульс живости» — пульс
-  виден в логах рана «Бот мини-аппа запущен»).
+- /start — ОНБОРДИНГ: сразу настройка персонализированной рассылки —
+  инлайн-чипы категорий (мультиселект, как в мини-аппе), «Все вакансии»,
+  «Настроить в мини-аппе» (web_app) и «Без уведомлений». Решение владельца
+  24.12: раньше /start молча включал «все вакансии» — теперь выбор за
+  пользователем, молча НЕ подписываем никого;
+- выбор чипов сохраняется в cat_subs (БД конвейера) — оттуда же читает
+  notify_subscribers при публикации вакансии в канал;
+- /stop — убрать подписку; /status — что настроено сейчас;
+- мини-апп присылает выбор экрана «Мои уведомления» через sendData →
+  web_app_data (тот же JSON-контракт), бот только пишет в cat_subs;
+- любое сообщение в личке — подсказка с кнопкой web_app «Открыть вакансии»
+  (Telegram требует https — GitHub Pages подходит);
+- web_app-кнопка «Вакансии» в меню (☰) чата с ботом — set_chat_menu_button
+  без chat_id задаёт её дефолтом для всех чатов бота;
+- БОТ МОЛЧИТ в каналах и группах: никаких системных сообщений (просьба
+  владельца 16.12 — пульс только в логах).
 
 Живёт в том же процессе, что и основной бот (третий поллинг рядом с
 propose-ботом): одна секретовая база, ноль отдельной инфраструктуры.
@@ -25,6 +31,7 @@ App → URL. Всё остальное (меню ☰ и кнопки в чате
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -41,6 +48,8 @@ from aiogram.types import (
 )
 
 from .config import Config
+from .db import Database
+from .gwvaki_site import CATS_LABELS
 
 log = logging.getLogger("hirify.gwvaki_bot")
 
@@ -49,9 +58,11 @@ MENU_TEXT = "Вакансии"
 WELCOME = (
     "🎲 <b>Gwaki Jobs</b> — вакансии iGaming\n"
     "беттинг · казино · крипта · аффилейт\n\n"
-    "Каталог свежих вакансий за 7 дней из канала <b>@gwvaki</b> —\n"
-    "с поиском по ключевым словам и откликом в один тап.\n\n"
-    "Жми кнопку и найди своё 👇"
+    "<b>Настроим персональную рассылку?</b>\n"
+    "Выберите, по каким направлениям присылать вакансии —\n"
+    "уведомление приходит сразу после публикации в канале <b>@gwvaki</b>.\n\n"
+    "Можно выбрать несколько. Не хочу ничего — просто откройте каталог:\n"
+    "он живёт в кнопке ниже и обновляется сам."
 )
 
 HELP_TEXT = (
@@ -66,6 +77,22 @@ HINT_TEXT = (
     "Кнопка ниже. А ещё вакансии можно читать в канале <b>@gwvaki</b>."
 )
 
+STATUS_TMPL = (
+    "🔕 <b>Ваши уведомления</b>\n"
+    "Категории: {cats}\n"
+    "Ключевые слова: {kw}\n"
+    "Режим: {mode}\n\n"
+    "Настроить: /start · Отключить: /stop"
+)
+
+STOPPED = (
+    "🔕 Уведомления выключены.\n"
+    "Каталог по кнопке ниже никуда не денется — включить снова: /start."
+)
+
+# выбор «все категории» — пустой список (как в cat_subs: [] = все)
+ALL_CATS: list[str] = []
+
 
 def app_keyboard(url: str) -> InlineKeyboardMarkup:
     """Кнопка-запуск мини-аппа: web_app в inline-клавиатуре (личка бота)."""
@@ -77,9 +104,96 @@ def app_keyboard(url: str) -> InlineKeyboardMarkup:
     ]])
 
 
-async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
+def _cat_rows(selected: set[str]) -> list[list[InlineKeyboardButton]]:
+    """Чипы категорий: 2 в ряд, мультиселект (✅/⬜️), порядок словаря CATS."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(CATS_LABELS), 2):
+        row = []
+        for label in CATS_LABELS[i:i + 2]:
+            mark = "✅" if label in selected else "⬜️"
+            row.append(InlineKeyboardButton(
+                text=f"{mark} {label}",
+                callback_data=f"cat:{label}",
+            ))
+        rows.append(row)
+    return rows
+
+
+def onboarding_keyboard(url: str, selected: set[str]) -> InlineKeyboardMarkup:
+    """Клавиатура онбординга /start: чипы категорий + действия."""
+    rows = _cat_rows(selected)
+    rows.append([
+        InlineKeyboardButton(
+            text="🌊 Все вакансии",
+            callback_data="cat:__all__",
+        ),
+        InlineKeyboardButton(
+            text="🔕 Без уведомлений",
+            callback_data="cat:__none__",
+        ),
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text="⚙️ Тонкая настройка",
+            web_app=WebAppInfo(url=url),
+        ),
+        InlineKeyboardButton(
+            text="✔ Готово",
+            callback_data="cat:__done__",
+        ),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _cats_line(cats) -> str:
+    """Человекочитаемо о подписке: None/[]/список."""
+    if cats is None:
+        return "не настроены"
+    if cats == []:
+        return "все категории"
+    return ", ".join(cats)
+
+
+def _kw_line(kw: list[str]) -> str:
+    return " ".join(kw) if kw else "—"
+
+
+async def _save_and_confirm(
+    db: Database, chat_id: int, cats, kw: list[str] = "", muted: bool = False,
+) -> str:
+    db.save_cat_sub(chat_id, cats, kw=" ".join(kw), muted=muted)
+    return (
+        "✅ Уведомления настроены: " + _cats_line(cats) +
+        (f" · слова: {' '.join(kw)}" if kw else "") +
+        (" · тихий режим" if muted else "")
+    )
+
+
+def _parse_webapp_data(raw: str) -> tuple[list | None, list[str], bool]:
+    """JSON из мини-аппа → (cats, kw, muted). Контракт: {cats: [...] | [] ,
+    kw: "строка", muted: bool}. Пустые/мусорные — (None, [], False)."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None, [], False
+    if not isinstance(data, dict):
+        return None, [], False
+    cats = data.get("cats")
+    if not isinstance(cats, list):
+        cats = None
+    kw = [w for w in (data.get("kw") or "").split() if w][:8]
+    muted = bool(data.get("muted"))
+    return cats, kw, muted
+
+
+async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
+                          services=None) -> asyncio.Task | None:
     """Запустить поллинг @Gwvaki_bot, если задан GWVAKI_APP_TOKEN.
 
+    db — БД конвейера (cat_subs); None (тесты/локальный запуск без БД) —
+    подписки не сохраняются, онбординг отвечает, но выбор не живёт.
+    services — контейнер: заполнит services.gwvaki_bot (уведомления при
+    публикациях шлёт ЭТОТ бот), None — уведомлений не будет.
     Возвращает Task поллинга либо None (не задан/невалиден/конфликт
     токенов/нет URL) — основной бот при этом НЕ страдает: проблема только
     в логе, мини-апп при этом всё равно живёт на GitHub Pages.
@@ -115,7 +229,9 @@ async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
             menu_button=MenuButtonWebApp(
                 text=MENU_TEXT, web_app=WebAppInfo(url=url)))
         await gbot.set_my_commands([
-            BotCommand(command="start", description="Каталог вакансий"),
+            BotCommand(command="start", description="Настроить уведомления"),
+            BotCommand(command="stop", description="Выключить уведомления"),
+            BotCommand(command="status", description="Мои уведомления"),
             BotCommand(command="help", description="Что это и как работает"),
         ])
     except Exception as e:  # noqa: BLE001 — меню не критично, кнопки в чате есть
@@ -123,13 +239,116 @@ async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
 
     router = Router(name="gwvaki_app")
 
+    def _selected(chat_id: int) -> set[str]:
+        """Текущий выбор чата для клавиатуры (пусто — ничего не выбрано)."""
+        sub = db.cat_sub(chat_id) if db else None
+        return set(sub["cats"] or []) if sub and sub["cats"] else set()
+
+    def _confirm(chat_id: int) -> str | None:
+        """Короткий ответ по текущей подписке (None — не настраивал)."""
+        sub = db.cat_sub(chat_id) if db else None
+        if not sub or sub["cats"] is None:
+            return None
+        if sub["cats"] == []:
+            return "✅ Уведомления включены: все категории"
+        return "✅ Уведомления включены: " + ", ".join(sub["cats"])
+
     @router.message(CommandStart())
     async def _start(msg: Message):
-        await msg.answer(WELCOME, reply_markup=app_keyboard(url))
+        await msg.answer(WELCOME, reply_markup=onboarding_keyboard(url, _selected(msg.chat.id)))
 
     @router.message(Command("help"))
     async def _help(msg: Message):
         await msg.answer(HELP_TEXT, reply_markup=app_keyboard(url))
+
+    @router.message(Command("stop"))
+    async def _stop(msg: Message):
+        if db:
+            db.remove_cat_sub(msg.chat.id)
+        await msg.answer(STOPPED, reply_markup=app_keyboard(url))
+
+    @router.message(Command("status"))
+    async def _status(msg: Message):
+        sub = db.cat_sub(msg.chat.id) if db else None
+        cats = sub["cats"] if sub else None
+        kw = sub["kw"] if sub else []
+        muted = sub["muted"] if sub else False
+        await msg.answer(STATUS_TMPL.format(
+            cats=_cats_line(cats),
+            kw=_kw_line(kw),
+            mode="🔕 тихий (без звука)" if muted else "🔔 со звуком",
+        ), reply_markup=onboarding_keyboard(url, set(cats or [])))
+
+    @router.callback_query(F.data == "cat:__done__")
+    async def _done(cb):
+        note = _confirm(cb.message.chat.id) if cb.message else None
+        await cb.answer(note or "Выберите категории выше — потом «Готово»", show_alert=True)
+
+    @router.callback_query(F.data == "cat:__all__")
+    async def _all(cb):
+        if db and cb.message:
+            db.save_cat_sub(cb.message.chat.id, [])
+        await cb.answer("✅ Все вакансии — уведомление на каждую публикацию")
+        try:
+            await cb.message.edit_reply_markup(
+                reply_markup=onboarding_keyboard(url, set()))
+        except Exception:  # noqa: BLE001 — старое сообщение могли удалить
+            pass
+
+    @router.callback_query(F.data == "cat:__none__")
+    async def _none(cb):
+        if db and cb.message:
+            db.save_cat_sub(cb.message.chat.id, None)
+        await cb.answer("🔕 Уведомлений не будет — каталог живёт в кнопке")
+        try:
+            await cb.message.edit_reply_markup(
+                reply_markup=onboarding_keyboard(url, set()))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @router.callback_query(F.data.startswith("cat:"))
+    async def _toggle(cb):
+        if not cb.message or not db:
+            await cb.answer()
+            return
+        chat_id = cb.message.chat.id
+        label = (cb.data or "")[4:]
+        if label not in CATS_LABELS:
+            await cb.answer()
+            return
+        cur = _selected(chat_id)
+        cur ^= {label}  # тумблер
+        db.save_cat_sub(chat_id, sorted(cur))
+        try:
+            await cb.message.edit_reply_markup(
+                reply_markup=onboarding_keyboard(url, cur))
+        except Exception:  # noqa: BLE001 — старое сообщение могли удалить
+            pass
+        await cb.answer(f"{label}: {'включено' if label in cur else 'выключено'}")
+
+    @router.message(F.web_app_data)
+    async def _from_app(msg: Message):
+        """Экран «Мои уведомления» мини-аппа прислал выбор (sendData)."""
+        if not db:
+            log.warning("Мини-апп прислал настройки, но БД недоступна — "
+                        "выбор не сохранён")
+            await msg.answer(
+                "⚠️ Не получилось сохранить настройки — попробуйте позже.",
+                reply_markup=app_keyboard(url))
+            return
+        cats, kw, muted = _parse_webapp_data(msg.web_app_data.data)
+        if cats is None:
+            await msg.answer(
+                "⚠️ Настройки не поняты — попробуйте ещё раз в мини-аппе.",
+                reply_markup=app_keyboard(url))
+            return
+        await _save_and_confirm(db, msg.chat.id, cats, kw, muted)
+        await msg.answer(
+            "✅ Настройки сохранены: " + _cats_line(cats) +
+            (f" · слова: {' '.join(kw)}" if kw else "") +
+            (" · тихий режим" if muted else ""),
+            reply_markup=onboarding_keyboard(url, set(cats or [])),
+        )
 
     @router.message(F.chat.type == "private")
     async def _any(msg: Message):
@@ -138,6 +357,8 @@ async def start_gwvaki_bot(cfg: Config) -> asyncio.Task | None:
     dp = Dispatcher()
     dp.include_router(router)
 
+    if services is not None:
+        services.gwvaki_bot = gbot  # уведомления публикаций шлёт этот бот
     log.info("Бот мини-аппа запущен: @%s → %s", me.username, url)
     return asyncio.create_task(
         dp.start_polling(gbot, drop_pending_updates=cfg.drop_pending_updates),

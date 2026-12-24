@@ -11,7 +11,7 @@
 import asyncio
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -254,9 +254,10 @@ def test_refresh_keeps_owner_formatting():
     assert "t.me/gwvaki/22" in text               # список обновился
     assert "t.me/gwvaki/11" in text
     # штамп осведляется реальной датой (время-бомба: зашитая «16.12» красила
-    # CI на следующий день после правки) — сверяемся с сегодня
-    today = datetime.now().strftime("%d.%m")
-    assert f"обновлено {today}," in text and "01.01" not in text  # штамп свежий
+    # CI на следующий день после правки) — сверяемся с сегодня ПО МСК
+    # (штамп пишется в _MSK; локальная дата расходится с ней после 21:00 UTC)
+    msk_today = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m")
+    assert f"обновлено {msk_today}," in text and "01.01" not in text  # штамп свежий
     # состав не менялся — пост вообще не трогаем (правки живут дальше)
     assert asyncio.run(refresh_pin_digest(bot, cfg, db)) is True
     assert len(bot.edits) == 1 and len(bot.forwards) == 1

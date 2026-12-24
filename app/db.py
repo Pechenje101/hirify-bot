@@ -20,6 +20,7 @@ send_failed/fetch_failed считаются «ещё не обработанны
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -106,6 +107,24 @@ CREATE TABLE IF NOT EXISTS subscribers (
 );
 -- настройки рассылки на подписчика добавляются миграцией в __init__
 -- (feeds TEXT: JSON-массив ключей разделов, '' = по умолчанию; silent INTEGER)
+
+-- Подписки уведомлений мини-аппа Gwaki Jobs (24.12): КАТЕГОРИИ, не разделы
+-- hirify. Выбор делается в @Gwvaki_bot (/start → кнопки категорий) или в
+-- мини-аппе («Мои уведомления»); уведомление уходит при ПУБЛИКАЦИИ вакансии
+-- в канал @gwvaki (крючок в handlers/_mod_publish) — из выгрузки витрины,
+-- матчингом заголовка по словарю CATS (app/gwvaki_site.notify_subscribers).
+-- ПУСТОЙ cats = «все категории» (осознанный выбор всего), NULL/строки нет —
+-- «настройки не открывал» (уведомлений нет: /start больше не включает
+-- «все вакансии» молча — решение владельца 24.12). kw = ключевые слова
+-- (необязательно, AND-матч по заголовку), muted — тихая доставка.
+CREATE TABLE IF NOT EXISTS cat_subs (
+    chat_id    INTEGER PRIMARY KEY,
+    cats       TEXT,                -- NULL: не настраивал; '' : все; иначе JSON-массив
+    kw         TEXT NOT NULL DEFAULT '',  -- ключевые слова, пробел (запятая)-разделённые
+    muted      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -847,6 +866,94 @@ class Database:
                 "UPDATE subscribers SET feeds=?, silent=?, display=? WHERE chat_id=?",
                 (raw, int(bool(silent)), display, chat_id),
             )
+            self.conn.commit()
+
+    # ---------- подписки уведомлений мини-аппа (cat_subs, 24.12) ----------
+
+    def cat_sub(self, chat_id: int) -> dict | None:
+        """Подписка мини-аппа: {chat_id, cats: list|None (None=не настраивал,
+        [] нет — «все» хранится пустой строкой JSON '[]'… см. save), kw, muted}.
+
+        Семантика cats: None — настроек нет (уведомлений не было); [] —
+        «все категории» (осознанный выбор всего); иначе — список выбранных.
+        """
+        with _LOCK:
+            row = self.conn.execute(
+                "SELECT chat_id, cats, kw, muted FROM cat_subs WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "chat_id": row["chat_id"],
+            "cats": self._parse_cats(row["cats"]),
+            "kw": self._parse_kw(row["kw"]),
+            "muted": bool(row["muted"]),
+        }
+
+    @staticmethod
+    def _parse_cats(raw) -> list | None:
+        """cats-колонка → None (не настраивал) | список (пустой = все)."""
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(data, list):
+            return None
+        return [str(x) for x in data if x]
+
+    @staticmethod
+    def _parse_kw(raw) -> list[str]:
+        """kw-колонка → список ключевых слов (пустой = нет ограничений)."""
+        s = (raw or "").strip()
+        if not s:
+            return []
+        return [w for w in re.split(r"[,\s]+", s) if w]
+
+    def cat_subs_all(self) -> list[dict]:
+        """Все подписки мини-аппа (для рассылки уведомлений)."""
+        with _LOCK:
+            rows = self.conn.execute(
+                "SELECT chat_id, cats, kw, muted FROM cat_subs"
+            ).fetchall()
+        return [
+            {
+                "chat_id": r["chat_id"],
+                "cats": self._parse_cats(r["cats"]),
+                "kw": self._parse_kw(r["kw"]),
+                "muted": bool(r["muted"]),
+            }
+            for r in rows
+        ]
+
+    def save_cat_sub(
+        self, chat_id: int, cats: list | None, kw: str = "", muted: bool = False,
+    ) -> None:
+        """Записать/обновить подписку мини-аппа.
+
+        cats=None — сброс («не настраивал»: уведомлений нет); [] — «все
+        категории»; иначе выбранные. Строкой сохраняем '[]' для «все»
+        (пустая строка занята совместимостью: пусто = NULL-семантика при
+        чтении легаси-строк из ранних попыток).
+        """
+        raw = None if cats is None else json.dumps(sorted(set(cats)), ensure_ascii=False)
+        with _LOCK:
+            self.conn.execute(
+                """INSERT INTO cat_subs (chat_id, cats, kw, muted, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(chat_id) DO UPDATE SET
+                     cats=excluded.cats, kw=excluded.kw, muted=excluded.muted,
+                     updated_at=excluded.updated_at""",
+                (chat_id, raw, (kw or "").strip(), int(bool(muted)), _now(), _now()),
+            )
+            self.conn.commit()
+
+    def remove_cat_sub(self, chat_id: int) -> None:
+        """Убрать подписку мини-аппа (/stop в @Gwvaki_bot)."""
+        with _LOCK:
+            self.conn.execute("DELETE FROM cat_subs WHERE chat_id=?", (chat_id,))
             self.conn.commit()
 
     # ---------- настройки ----------
