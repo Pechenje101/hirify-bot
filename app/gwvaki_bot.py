@@ -28,6 +28,7 @@ propose-ботом): одна секретовая база, ноль отдел
 только через @BotFather — /mybots → Gwvaki_bot → Bot Settings → Main Mini
 App → URL. Всё остальное (меню ☰ и кнопки в чате) этот модуль делает сам.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -37,6 +38,7 @@ import logging
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -96,12 +98,62 @@ ALL_CATS: list[str] = []
 
 def app_keyboard(url: str) -> InlineKeyboardMarkup:
     """Кнопка-запуск мини-аппа: web_app в inline-клавиатуре (личка бота)."""
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="🎲 Открыть вакансии",
-            web_app=WebAppInfo(url=url),
-        )
-    ]])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎲 Открыть вакансии",
+                    web_app=WebAppInfo(url=url),
+                )
+            ]
+        ]
+    )
+
+
+def _kb_selected(message: Message | None) -> set[str] | None:
+    """Выбор, ВИЗУАЛЬНО показанный на клавиатуре сообщения.
+
+    Тумблер обязан исходить из неё, а не из БД: в чате висит несколько
+    /start-сообщений, каждое со своим снимком галочек. Читая БД, бот
+    переключал не то, что видит пользователь: на старом сообщении жмёшь
+    ⬜️ HR, а в БД HR уже выбран — перерисовка присылала ту же ⬜️, Telegram
+    отвечал «message is not modified», и ВИЗУАЛЬНО ничего не происходило
+    (жалоба владельца 25.12: «нажимаю HR/Support — галочка не ставится»).
+    Клавиатуры нет (сообщение удалено/не наше) — None, тумблер не решает.
+    """
+    rows = _kb_rows(message)
+    if rows is None:
+        return None
+    out: set[str] = set()
+    for row in rows:
+        for btn in row:
+            data = (
+                btn.callback_data
+                if hasattr(btn, "callback_data")
+                else btn.get("callback_data")
+            )
+            text = btn.text if hasattr(btn, "text") else btn.get("text", "")
+            label = (data or "")[4:]
+            if (
+                (data or "").startswith("cat:")
+                and label in CATS_LABELS
+                and str(text).startswith("✅")
+            ):
+                out.add(label)
+    return out
+
+
+def _kb_rows(message: Message | None) -> list | None:
+    """inline_keyboard-ряды сообщения; None — клавиатуры нет.
+
+    reply_markup бывает уже словарём (aiogram иногда отдаёт сериализованную
+    форму) — равно читаемо и для объекта, и для dict."""
+    rm = getattr(message, "reply_markup", None) if message else None
+    if rm is None:
+        return None
+    if isinstance(rm, dict):
+        return rm.get("inline_keyboard") or None
+    return getattr(rm, "inline_keyboard", None)
 
 
 def _cat_rows(selected: set[str]) -> list[list[InlineKeyboardButton]]:
@@ -109,39 +161,46 @@ def _cat_rows(selected: set[str]) -> list[list[InlineKeyboardButton]]:
     rows: list[list[InlineKeyboardButton]] = []
     for i in range(0, len(CATS_LABELS), 2):
         row = []
-        for label in CATS_LABELS[i:i + 2]:
+        for label in CATS_LABELS[i : i + 2]:
             mark = "✅" if label in selected else "⬜️"
-            row.append(InlineKeyboardButton(
-                text=f"{mark} {label}",
-                callback_data=f"cat:{label}",
-            ))
+            row.append(
+                InlineKeyboardButton(
+                    text=f"{mark} {label}",
+                    callback_data=f"cat:{label}",
+                )
+            )
         rows.append(row)
     return rows
 
 
 def onboarding_keyboard(url: str, selected: set[str]) -> InlineKeyboardMarkup:
-    """Клавиатура онбординга /start: чипы категорий + действия."""
+    """Клавиатура онбординга /start: чипы категорий + действия.
+
+    Кнопка «⚙️ Тонкая настройка» (web_app → экран уведомлений мини-аппа)
+    убрана 25.12: в мини-аппе v1.9 экрана уведомлений больше нет — ссылка
+    вела в никуда. web_app-кнопка каталога осталась в /help, /stop и
+    подсказке (app_keyboard)."""
     rows = _cat_rows(selected)
-    rows.append([
-        InlineKeyboardButton(
-            text="🌊 Все вакансии",
-            callback_data="cat:__all__",
-        ),
-        InlineKeyboardButton(
-            text="🔕 Без уведомлений",
-            callback_data="cat:__none__",
-        ),
-    ])
-    rows.append([
-        InlineKeyboardButton(
-            text="⚙️ Тонкая настройка",
-            web_app=WebAppInfo(url=url),
-        ),
-        InlineKeyboardButton(
-            text="✔ Готово",
-            callback_data="cat:__done__",
-        ),
-    ])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🌊 Все вакансии",
+                callback_data="cat:__all__",
+            ),
+            InlineKeyboardButton(
+                text="🔕 Без уведомлений",
+                callback_data="cat:__none__",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✔ Готово",
+                callback_data="cat:__done__",
+            ),
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -159,13 +218,18 @@ def _kw_line(kw: list[str]) -> str:
 
 
 async def _save_and_confirm(
-    db: Database, chat_id: int, cats, kw: list[str] = "", muted: bool = False,
+    db: Database,
+    chat_id: int,
+    cats,
+    kw: list[str] = "",
+    muted: bool = False,
 ) -> str:
     db.save_cat_sub(chat_id, cats, kw=" ".join(kw), muted=muted)
     return (
-        "✅ Уведомления настроены: " + _cats_line(cats) +
-        (f" · слова: {' '.join(kw)}" if kw else "") +
-        (" · тихий режим" if muted else "")
+        "✅ Уведомления настроены: "
+        + _cats_line(cats)
+        + (f" · слова: {' '.join(kw)}" if kw else "")
+        + (" · тихий режим" if muted else "")
     )
 
 
@@ -186,8 +250,9 @@ def _parse_webapp_data(raw: str) -> tuple[list | None, list[str], bool]:
     return cats, kw, muted
 
 
-async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
-                          services=None) -> asyncio.Task | None:
+async def start_gwvaki_bot(
+    cfg: Config, db: Database | None = None, services=None
+) -> asyncio.Task | None:
     """Запустить поллинг @Gwvaki_bot, если задан GWVAKI_APP_TOKEN.
 
     db — БД конвейера (cat_subs); None (тесты/локальный запуск без БД) —
@@ -201,24 +266,33 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
     token = (cfg.gwvaki_app_token or "").strip()
     url = (cfg.gwvaki_app_url or "").strip()
     if not token:
-        log.info("GWVAKI_APP_TOKEN не задан: бот мини-аппа не запускается "
-                 "(сайт при этом работает сам по себе)")
+        log.info(
+            "GWVAKI_APP_TOKEN не задан: бот мини-аппа не запускается "
+            "(сайт при этом работает сам по себе)"
+        )
         return None
     if not url.startswith("https://"):
-        log.warning("GWVAKI_APP_URL не задан/не https (%s): кнопки web_app "
-                    "невозможны — бот мини-аппа не запущен", url or "пусто")
+        log.warning(
+            "GWVAKI_APP_URL не задан/не https (%s): кнопки web_app "
+            "невозможны — бот мини-аппа не запущен",
+            url or "пусто",
+        )
         return None
     if token == cfg.bot_token or token == (cfg.propose_bot_token or "").strip():
-        log.error("GWVAKI_APP_TOKEN совпадает с другим токеном бота: два "
-                  "поллинга одного токена = 409 Conflict — не запущен")
+        log.error(
+            "GWVAKI_APP_TOKEN совпадает с другим токеном бота: два "
+            "поллинга одного токена = 409 Conflict — не запущен"
+        )
         return None
     try:
-        gbot = Bot(token=token,
-                   default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        gbot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
         me = await gbot.get_me()
     except Exception as e:  # noqa: BLE001 — токен/сеть: основной бот не трогаем
-        log.error("GWVAKI_APP_TOKEN невалиден (getMe не прошёл: %s) — "
-                  "бот мини-аппа не запущен.", e)
+        log.error(
+            "GWVAKI_APP_TOKEN невалиден (getMe не прошёл: %s) — "
+            "бот мини-аппа не запущен.",
+            e,
+        )
         return None
 
     # web_app-кнопка в меню ☰ (дефолт для всех чатов бота) — переживает
@@ -226,14 +300,16 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
     # самозамещаются, а так владелец видит кнопку сразу после деплоя.
     try:
         await gbot.set_chat_menu_button(
-            menu_button=MenuButtonWebApp(
-                text=MENU_TEXT, web_app=WebAppInfo(url=url)))
-        await gbot.set_my_commands([
-            BotCommand(command="start", description="Настроить уведомления"),
-            BotCommand(command="stop", description="Выключить уведомления"),
-            BotCommand(command="status", description="Мои уведомления"),
-            BotCommand(command="help", description="Что это и как работает"),
-        ])
+            menu_button=MenuButtonWebApp(text=MENU_TEXT, web_app=WebAppInfo(url=url))
+        )
+        await gbot.set_my_commands(
+            [
+                BotCommand(command="start", description="Настроить уведомления"),
+                BotCommand(command="stop", description="Выключить уведомления"),
+                BotCommand(command="status", description="Мои уведомления"),
+                BotCommand(command="help", description="Что это и как работает"),
+            ]
+        )
     except Exception as e:  # noqa: BLE001 — меню не критично, кнопки в чате есть
         log.warning("Меню/команды Gwvaki_bot не встали: %s", e)
 
@@ -255,7 +331,9 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
 
     @router.message(CommandStart())
     async def _start(msg: Message):
-        await msg.answer(WELCOME, reply_markup=onboarding_keyboard(url, _selected(msg.chat.id)))
+        await msg.answer(
+            WELCOME, reply_markup=onboarding_keyboard(url, _selected(msg.chat.id))
+        )
 
     @router.message(Command("help"))
     async def _help(msg: Message):
@@ -273,16 +351,21 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
         cats = sub["cats"] if sub else None
         kw = sub["kw"] if sub else []
         muted = sub["muted"] if sub else False
-        await msg.answer(STATUS_TMPL.format(
-            cats=_cats_line(cats),
-            kw=_kw_line(kw),
-            mode="🔕 тихий (без звука)" if muted else "🔔 со звуком",
-        ), reply_markup=onboarding_keyboard(url, set(cats or [])))
+        await msg.answer(
+            STATUS_TMPL.format(
+                cats=_cats_line(cats),
+                kw=_kw_line(kw),
+                mode="🔕 тихий (без звука)" if muted else "🔔 со звуком",
+            ),
+            reply_markup=onboarding_keyboard(url, set(cats or [])),
+        )
 
     @router.callback_query(F.data == "cat:__done__")
     async def _done(cb):
         note = _confirm(cb.message.chat.id) if cb.message else None
-        await cb.answer(note or "Выберите категории выше — потом «Готово»", show_alert=True)
+        await cb.answer(
+            note or "Выберите категории выше — потом «Готово»", show_alert=True
+        )
 
     @router.callback_query(F.data == "cat:__all__")
     async def _all(cb):
@@ -291,7 +374,10 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
         await cb.answer("✅ Все вакансии — уведомление на каждую публикацию")
         try:
             await cb.message.edit_reply_markup(
-                reply_markup=onboarding_keyboard(url, set()))
+                reply_markup=onboarding_keyboard(url, _kb_selected(cb.message) or set())
+            )
+        except TelegramBadRequest:  # «message is not modified»: уже «все»
+            pass
         except Exception:  # noqa: BLE001 — старое сообщение могли удалить
             pass
 
@@ -302,7 +388,10 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
         await cb.answer("🔕 Уведомлений не будет — каталог живёт в кнопке")
         try:
             await cb.message.edit_reply_markup(
-                reply_markup=onboarding_keyboard(url, set()))
+                reply_markup=onboarding_keyboard(url, set())
+            )
+        except TelegramBadRequest:  # «message is not modified»: уже пусто
+            pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -316,37 +405,51 @@ async def start_gwvaki_bot(cfg: Config, db: Database | None = None,
         if label not in CATS_LABELS:
             await cb.answer()
             return
-        cur = _selected(chat_id)
+        # СОСТОЯНИЕ — С КЛАВИАТУРЫ ЭТОГО СООБЩЕНИЯ (не из БД): тумблер
+        # переключает то, что юзер ВИДИТ на кнопке; БД записываем результат
+        # тумблера. Иначе при нескольких /start-сообщениях тумблер молча
+        # переворачивал чужой снимок — и «message is not modified»
+        cur = _kb_selected(cb.message)
+        if cur is None:
+            await cb.answer("Кнопка устарела — откройте /start заново")
+            return
         cur ^= {label}  # тумблер
         db.save_cat_sub(chat_id, sorted(cur))
+        await cb.answer(f"{label}: {'включено' if label in cur else 'выключено'}")
         try:
             await cb.message.edit_reply_markup(
-                reply_markup=onboarding_keyboard(url, cur))
+                reply_markup=onboarding_keyboard(url, cur)
+            )
+        except TelegramBadRequest:  # перерисовка совпала — уже так
+            pass
         except Exception:  # noqa: BLE001 — старое сообщение могли удалить
             pass
-        await cb.answer(f"{label}: {'включено' if label in cur else 'выключено'}")
 
     @router.message(F.web_app_data)
     async def _from_app(msg: Message):
         """Экран «Мои уведомления» мини-аппа прислал выбор (sendData)."""
         if not db:
-            log.warning("Мини-апп прислал настройки, но БД недоступна — "
-                        "выбор не сохранён")
+            log.warning(
+                "Мини-апп прислал настройки, но БД недоступна — выбор не сохранён"
+            )
             await msg.answer(
                 "⚠️ Не получилось сохранить настройки — попробуйте позже.",
-                reply_markup=app_keyboard(url))
+                reply_markup=app_keyboard(url),
+            )
             return
         cats, kw, muted = _parse_webapp_data(msg.web_app_data.data)
         if cats is None:
             await msg.answer(
                 "⚠️ Настройки не поняты — попробуйте ещё раз в мини-аппе.",
-                reply_markup=app_keyboard(url))
+                reply_markup=app_keyboard(url),
+            )
             return
         await _save_and_confirm(db, msg.chat.id, cats, kw, muted)
         await msg.answer(
-            "✅ Настройки сохранены: " + _cats_line(cats) +
-            (f" · слова: {' '.join(kw)}" if kw else "") +
-            (" · тихий режим" if muted else ""),
+            "✅ Настройки сохранены: "
+            + _cats_line(cats)
+            + (f" · слова: {' '.join(kw)}" if kw else "")
+            + (" · тихий режим" if muted else ""),
             reply_markup=onboarding_keyboard(url, set(cats or [])),
         )
 
