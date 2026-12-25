@@ -24,6 +24,7 @@ ERROR: сайт — витрина, не критический путь бот�
 JS-словаря витрины (index.html), категорию решает ТОЛЬКО заголовок —
 ровно как у чипов витрины (заявка владельца 20.12 №3).
 """
+
 from __future__ import annotations
 
 import base64
@@ -37,6 +38,8 @@ from typing import Optional
 import httpx
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
+from .cards import inline_keyboard as card_inline_keyboard
+from .cards import render_classic_html
 from .config import parse_feeds, parse_group_sources, parse_tg_channels
 from .db import Database
 from .moderation import NEW_POST_CHANNEL_NAME
@@ -80,7 +83,7 @@ def _best_contact(v: Vacancy) -> Optional[dict]:
     """
     ordered = sorted(
         v.contacts,
-        key=lambda c: (0 if c.kind == "username" else 1 if c.kind == "user_id" else 2),
+        key=lambda c: 0 if c.kind == "username" else 1 if c.kind == "user_id" else 2,
     )
     for c in ordered:
         if c.kind in ("username", "user_id") or c.kind == "channel":
@@ -150,15 +153,21 @@ def build_jobs(db: Database, now: Optional[datetime] = None) -> list[dict]:
     """
     now = now or _iso_now()
     # posted_at в карточках сравниваем/сортируем как naive UTC — cutoff тоже
-    cutoff = (now - timedelta(days=DAYS_WINDOW)).astimezone(timezone.utc).replace(tzinfo=None)
+    cutoff = (
+        (now - timedelta(days=DAYS_WINDOW))
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
     channel = _channel_path()
     rows = db.recent_channel_posts(days=DAYS_WINDOW + 1)  # +1 день запаса
     cards: list[dict] = []
     for row in rows:
         posted = _parse_dt(row.get("posted_at") or "")
         if posted is None:
-            log.warning("jobs.json: job %s без валидной даты публикации — пропущен",
-                        row.get("job_id"))
+            log.warning(
+                "jobs.json: job %s без валидной даты публикации — пропущен",
+                row.get("job_id"),
+            )
             continue
         if posted < cutoff:
             continue  # старше окна (граница SQL — день в запасе, дорезаем тут)
@@ -212,8 +221,9 @@ def sources_payload(cfg) -> dict:
     }
 
 
-def jobs_payload(db: Database, now: Optional[datetime] = None,
-                 cfg: Optional[object] = None) -> dict:
+def jobs_payload(
+    db: Database, now: Optional[datetime] = None, cfg: Optional[object] = None
+) -> dict:
     """Полный jobs.json: метаданные, источники конвейера + карточки."""
     jobs = build_jobs(db, now=now)
     return {
@@ -267,8 +277,9 @@ async def push_jobs_json(cfg, db: Database) -> bool:
                 }
                 r = await client.put(api, headers=headers, json=body)
                 if r.status_code in (200, 201):
-                    log.info("jobs.json обновлён: %s вакансий → %s",
-                             payload["count"], repo)
+                    log.info(
+                        "jobs.json обновлён: %s вакансий → %s", payload["count"], repo
+                    )
                     return True
                 if r.status_code == 409 and attempt == 1:
                     # sha устарел за время запроса — перечитаем и повторим
@@ -277,8 +288,7 @@ async def push_jobs_json(cfg, db: Database) -> bool:
                         sha = r2.json().get("sha") or ""
                         continue
                 break
-        log.warning("jobs.json не принят GitHub (%s): %s",
-                    r.status_code, r.text[:200])
+        log.warning("jobs.json не принят GitHub (%s): %s", r.status_code, r.text[:200])
     except Exception as e:  # noqa: BLE001 — витрина не критична для бота
         log.warning("jobs.json: сеть/сборка не прошли: %s", e)
     return False
@@ -298,26 +308,52 @@ CATS: list[tuple[str, re.Pattern[str]]] = [
     ("Affiliate", re.compile(r"affiliate|аффил|партнерск|cpa", re.I)),
     ("Buyer", re.compile(r"buyer|байер|медиаба|арбитраж|traffic|трафик", re.I)),
     ("CRM", re.compile(r"crm|retention|ретенш|удержан", re.I)),
-    ("Dev", re.compile(
-        r"\bdev(eloper)?\b|\bengineer\b|devops|программ|back.?end|front.?end"
-        r"|full.?stack|инженер|разработчик", re.I)),
-    ("Analytics", re.compile(
-        r"analytic|аналитик|analyst|\bbi\b|\bdata\b|\bsql\b|исследован", re.I)),
+    (
+        "Dev",
+        re.compile(
+            r"\bdev(eloper)?\b|\bengineer\b|devops|программ|back.?end|front.?end"
+            r"|full.?stack|инженер|разработчик",
+            re.I,
+        ),
+    ),
+    (
+        "Analytics",
+        re.compile(
+            r"analytic|аналитик|analyst|\bbi\b|\bdata\b|\bsql\b|исследован", re.I
+        ),
+    ),
     ("Marketing", re.compile(r"marketing|маркетинг|маркетер|performance|smm", re.I)),
-    ("Product", re.compile(
-        r"\bproduct\b|продуктов|продакт|продукт[- ]?менеджер|продукт[- ]?овнер"
-        r"|project.?manager|проектн", re.I)),
+    (
+        "Product",
+        re.compile(
+            r"\bproduct\b|продуктов|продакт|продукт[- ]?менеджер|продукт[- ]?овнер"
+            r"|project.?manager|проектн",
+            re.I,
+        ),
+    ),
     ("Payments", re.compile(r"payment|платеж|казнач|treasury|выплат", re.I)),
     ("Sales", re.compile(r"\bsales\b|продаж", re.I)),
-    ("Design", re.compile(
-        r"design|дизайн|\bui\b|\bux\b|graphic|графич|brand|бренд|creative"
-        r"|креатив", re.I)),
+    (
+        "Design",
+        re.compile(
+            r"design|дизайн|\bui\b|\bux\b|graphic|графич|brand|бренд|creative"
+            r"|креатив",
+            re.I,
+        ),
+    ),
     ("HR", re.compile(r"\bhr\b|recruit|рекруит|рекрутер|персонал|кадр", re.I)),
-    ("Compliance", re.compile(r"compliance|aml|kyc|комплаенс|risk|риск|legal|юрис", re.I)),
+    (
+        "Compliance",
+        re.compile(r"compliance|aml|kyc|комплаенс|risk|риск|legal|юрис", re.I),
+    ),
     ("Account", re.compile(r"account|аккаунт", re.I)),
     ("Support", re.compile(r"support|саппорт|поддержк|helpdesk", re.I)),
-    ("Content", re.compile(
-        r"copywrit|копирайт|content|контент|writer|автор|редактор|editor", re.I)),
+    (
+        "Content",
+        re.compile(
+            r"copywrit|копирайт|content|контент|writer|автор|редактор|editor", re.I
+        ),
+    ),
 ]
 
 CATS_LABELS: list[str] = [c for c, _ in CATS]
@@ -361,14 +397,22 @@ def sub_matches(sub: dict, title: str) -> bool:
 
 
 def notify_text(card: dict) -> str:
-    """Текст уведомления: жирный заголовок, строка-подпись «компания ·
-    зарплата · категории», ссылка на пост канала."""
+    """Текст уведомления (СТАРЫЙ компакт-вид, 24.12 — оставлен для
+    тестов/совместимости): жирный заголовок, строка-подпись «компания ·
+    зарплата · категории», ссылка на пост канала.
+
+    Доставка 25.12 ушла на КАРТОЧКУ КАК В КАНАЛЕ — notify_text больше
+    не используется рассылкой (см. notify_subscribers)."""
     e = html.escape
     title = e(card.get("title") or "Вакансия")
-    parts = [p for p in (
-        e(card.get("company") or ""),
-        e(card.get("salary") or ""),
-    ) if p]
+    parts = [
+        p
+        for p in (
+            e(card.get("company") or ""),
+            e(card.get("salary") or ""),
+        )
+        if p
+    ]
     cats = job_categories(card.get("title") or "")
     if cats:
         parts.append(" ".join(f"#{c}" for c in cats))
@@ -384,13 +428,40 @@ def notify_text(card: dict) -> str:
 def notify_markup(app_url: str, post_url: str) -> InlineKeyboardMarkup:
     """Кнопки уведомления: «Откликнуться» (пост/контакт) + «Каталог»
     (мини-апп). web_app-кнопка требует лички — уведомления только туда
-    и уходят, так что кнопка валидна всегда."""
+    и уходят, так что кнопка валидна всегда.
+
+    Доставка 25.12 строит клавиатуру КАК У ПОСТА КАНАЛА + «Больше
+    вакансий» (см. notify_subscribers); эта — старой компакт-формы,
+    оставлена для совместимости/тестов."""
     rows: list[list[InlineKeyboardButton]] = []
     if post_url:
         rows.append([InlineKeyboardButton(text="📨 Откликнуться", url=post_url)])
     if app_url:
-        rows.append([InlineKeyboardButton(
-            text="🎲 Больше вакансий", web_app=WebAppInfo(url=app_url))])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🎲 Больше вакансий", web_app=WebAppInfo(url=app_url)
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _notify_keyboard(v: Vacancy, app_url: str) -> InlineKeyboardMarkup:
+    """Клавиатура уведомления: КАК У ПОСТА В КАНАЛЕ (inline_keyboard из
+    cards — «✉️ Написать рекрутеру»/«Открыть контакт», тем же стилем
+    primary) + строка «🎲 Больше вакансий» (мини-апп — фича лички,
+    которой у поста нет). Пустая клавиатура канала (контакты в тексте) —
+    остаётся только «Больше вакансий»."""
+    rows = [list(row) for row in card_inline_keyboard(v).inline_keyboard]
+    if app_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🎲 Больше вакансий", web_app=WebAppInfo(url=app_url)
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -419,7 +490,18 @@ async def notify_subscribers(bot, cfg, db: Database, job_id: int) -> int:
     title = card.get("title") or "Вакансия"
 
     app_url = (getattr(cfg, "gwvaki_app_url", "") or "").strip()
-    markup = notify_markup(app_url, card.get("post_url") or "")
+
+    # ВИД КАК В КАНАЛЕ (25.12, заявка владельца «приходили как в
+    # t.me/gwvaki»): уведомление — не компакт-строка, а ТА ЖЕ
+    # классик-карточка, что уходит постом в канал: render_classic_html +
+    # inline_keyboard из cards (заголовок, факты-панель, сворачиваемое
+    # описание, контакт, синяя primary-кнопка). Кнопка «🎲 Больше
+    # вакансий» (мини-апп) — бонус лички, его у поста нет.
+    # Пересылка/копия поста (forward/copy_message) отвергнута: нужен
+    # мини-апп-бот админом канала, шапка «переслано от…», а свои
+    # кнопки у копии не заменяются.
+    text = render_classic_html(v)
+    markup = _notify_keyboard(v, app_url)
 
     sent = 0
     for s in subs:
@@ -427,16 +509,26 @@ async def notify_subscribers(bot, cfg, db: Database, job_id: int) -> int:
             continue
         try:
             await bot.send_message(
-                chat_id=s["chat_id"], text=notify_text(card), parse_mode="HTML",
+                chat_id=s["chat_id"],
+                text=text,
+                parse_mode="HTML",
                 disable_web_page_preview=True,
                 disable_notification=bool(s.get("muted")),
                 reply_markup=markup,
             )
             sent += 1
         except Exception as e:  # noqa: BLE001 — один чат не роняет рассылку
-            log.warning("Уведомление мини-аппа: чат %s не получил job %s (%s)",
-                        s["chat_id"], job_id, e)
+            log.warning(
+                "Уведомление мини-аппа: чат %s не получил job %s (%s)",
+                s["chat_id"],
+                job_id,
+                e,
+            )
     if sent:
-        log.info("Уведомления мини-аппа: job %s «%s» → %d подписчикам",
-                 job_id, title[:40], sent)
+        log.info(
+            "Уведомления мини-аппа: job %s «%s» → %d подписчикам",
+            job_id,
+            title[:40],
+            sent,
+        )
     return sent
