@@ -17,7 +17,6 @@ send_failed/fetch_failed считаются «ещё не обработанны
 - silent — 1 = тихий режим (без звука уведомлений);
 - display — вид карточек: 'bubble' | 'rich' | 'classic' | '' (= auto).
 """
-
 from __future__ import annotations
 
 import json
@@ -42,12 +41,7 @@ RETRYABLE_STATUSES = ("send_failed", "fetch_failed", "new")
 # Для дайджеста (/digest) не показываем: посты-не-вакансии (болтовня каналов),
 # скам, fetch_failed (страницы, которые так и не прочитали), дубли контента
 # (та же вакансия уже доставлялась из другого источника).
-DIGEST_HIDDEN_STATUSES = (
-    "skipped_not_vacancy",
-    "skipped_scam",
-    "fetch_failed",
-    "skipped_duplicate",
-)
+DIGEST_HIDDEN_STATUSES = ("skipped_not_vacancy", "skipped_scam", "fetch_failed", "skipped_duplicate")
 
 # Дедуп по содержимому работает в этом окне: репосты HR случаются за часы-дни;
 # старше — уже не дубли, а «возобновили набор» (правильное решение — показать).
@@ -136,18 +130,6 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-
--- Голосование вакансий в мини-аппе (26.12): один человек — один голос на
--- вакансию (UNIQUE(job_id, chat_id)): смена или снятие ставится UPSERT'ом.
--- voice: 'up' | 'down' | '' (снятие). Счётчики витрины — GROUP BY поверх
--- этой таблицы; персональных голосов наружу (в votes.json) не отдаём.
-CREATE TABLE IF NOT EXISTS job_votes (
-    job_id    INTEGER NOT NULL,
-    chat_id   INTEGER NOT NULL,
-    voice     TEXT    NOT NULL,
-    voted_at  TEXT    NOT NULL,
-    PRIMARY KEY (job_id, chat_id)
-);
 """
 
 
@@ -178,9 +160,7 @@ class Database:
             # миграция старых баз: колонка attempts
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
             if "attempts" not in cols:
-                self.conn.execute(
-                    "ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
-                )
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             # миграция старых баз: модерация публикаций (канал владельца):
             # mod_status — '' (обычная рассылка) | 'queue' | 'posted' | 'no';
             # payload — ПОЛНЫЙ JSON Vacancy при постановке в очередь: описание,
@@ -188,13 +168,9 @@ class Database:
             # нажатия «Опубликовать» (раны Actions самозамещаются — панель и
             # нажатие живут в разных ранах, между ними был рестарт)
             if "mod_status" not in cols:
-                self.conn.execute(
-                    "ALTER TABLE jobs ADD COLUMN mod_status TEXT NOT NULL DEFAULT ''"
-                )
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN mod_status TEXT NOT NULL DEFAULT ''")
             if "payload" not in cols:
-                self.conn.execute(
-                    "ALTER TABLE jobs ADD COLUMN payload TEXT NOT NULL DEFAULT ''"
-                )
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN payload TEXT NOT NULL DEFAULT ''")
             # миграция старых баз: дедуп контента + публикация в канал владельца:
             # dedup_hash — отпечаток «заголовок+компания» для межисточникового
             # дедупа (копии одной вакансии в разных ТГ-каналах имеют разные id);
@@ -229,17 +205,14 @@ class Database:
             # в несуществующие сообщения.
             if "post_link" not in cols:
                 self.conn.execute(
-                    "ALTER TABLE jobs ADD COLUMN post_link TEXT NOT NULL DEFAULT ''"
-                )
+                    "ALTER TABLE jobs ADD COLUMN post_link TEXT NOT NULL DEFAULT ''")
                 self.conn.execute(
                     "UPDATE jobs SET post_link='https://t.me/Gambleworkvac'"
                     " WHERE post_link='' AND chan_msg_id>0 AND posted_at!=''"
-                    " AND datetime(posted_at) < '2026-12-15 20:53'"
-                )
+                    " AND datetime(posted_at) < '2026-12-15 20:53'")
                 self.conn.execute(
                     "UPDATE jobs SET post_link='https://t.me/gwvaki'"
-                    " WHERE post_link='' AND chan_msg_id>0 AND posted_at!=''"
-                )
+                    " WHERE post_link='' AND chan_msg_id>0 AND posted_at!=''")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(dedup_hash)"
             )
@@ -250,21 +223,17 @@ class Database:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_vacancy_id"
                 " ON jobs(vacancy_id) WHERE vacancy_id IS NOT NULL"
             )
-            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_slug ON jobs(slug)")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_slug ON jobs(slug)"
+            )
             # миграция старых баз: настройки подписчика (feeds, silent, display)
             scols = {r[1] for r in self.conn.execute("PRAGMA table_info(subscribers)")}
             if "feeds" not in scols:
-                self.conn.execute(
-                    "ALTER TABLE subscribers ADD COLUMN feeds TEXT NOT NULL DEFAULT ''"
-                )
+                self.conn.execute("ALTER TABLE subscribers ADD COLUMN feeds TEXT NOT NULL DEFAULT ''")
             if "silent" not in scols:
-                self.conn.execute(
-                    "ALTER TABLE subscribers ADD COLUMN silent INTEGER NOT NULL DEFAULT 0"
-                )
+                self.conn.execute("ALTER TABLE subscribers ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
             if "display" not in scols:
-                self.conn.execute(
-                    "ALTER TABLE subscribers ADD COLUMN display TEXT NOT NULL DEFAULT ''"
-                )
+                self.conn.execute("ALTER TABLE subscribers ADD COLUMN display TEXT NOT NULL DEFAULT ''")
             self.conn.commit()
 
     # ---------- вакансии ----------
@@ -281,11 +250,13 @@ class Database:
             return set()
         out: set[int] = set()
         retry_clause = (
-            " AND status NOT IN (" + ",".join("?" * len(RETRYABLE_STATUSES)) + ")"
+            " AND status NOT IN ("
+            + ",".join("?" * len(RETRYABLE_STATUSES))
+            + ")"
         )
         with _LOCK:
             for start in range(0, len(ids), 400):
-                chunk = ids[start : start + 400]
+                chunk = ids[start:start + 400]
                 ph = ",".join("?" * len(chunk))
                 rows = self.conn.execute(
                     f"SELECT job_id FROM jobs WHERE job_id IN ({ph}){retry_clause}",
@@ -296,29 +267,22 @@ class Database:
 
     def job_attempts(self, job_id: int) -> int:
         with _LOCK:
-            row = self.conn.execute(
-                "SELECT attempts FROM jobs WHERE job_id=?", (job_id,)
-            ).fetchone()
+            row = self.conn.execute("SELECT attempts FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return int(row["attempts"] or 0) if row else 0
 
     def bump_job_attempts(self, job_id: int) -> int:
         """+1 к счётчику попыток; возвращает новое значение."""
         with _LOCK:
             self.conn.execute(
-                "UPDATE jobs SET attempts=COALESCE(attempts,0)+1 WHERE job_id=?",
-                (job_id,),
+                "UPDATE jobs SET attempts=COALESCE(attempts,0)+1 WHERE job_id=?", (job_id,)
             )
             self.conn.commit()
-            row = self.conn.execute(
-                "SELECT attempts FROM jobs WHERE job_id=?", (job_id,)
-            ).fetchone()
+            row = self.conn.execute("SELECT attempts FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return int(row["attempts"] or 0) if row else 0
 
     def job_status(self, job_id: int) -> str | None:
         with _LOCK:
-            row = self.conn.execute(
-                "SELECT status FROM jobs WHERE job_id=?", (job_id,)
-            ).fetchone()
+            row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return row["status"] if row else None
 
     def get_job(self, job_id: int) -> dict | None:
@@ -458,9 +422,7 @@ class Database:
         """
         if days <= 0:
             return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
-            timespec="seconds"
-        )
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with _LOCK:
             cur = self.conn.execute("DELETE FROM jobs WHERE first_seen < ?", (cutoff,))
             removed = max(cur.rowcount or 0, 0)
@@ -495,9 +457,7 @@ class Database:
         пропущенные копии не считаются, старьё — «возобновили набор»."""
         if not dedup_hash:
             return None
-        cutoff = (
-            datetime.now(timezone.utc) - timedelta(days=DEDUP_WINDOW_DAYS)
-        ).isoformat(timespec="seconds")
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=DEDUP_WINDOW_DAYS)).isoformat(timespec="seconds")
         with _LOCK:
             row = self.conn.execute(
                 "SELECT job_id FROM jobs WHERE dedup_hash=? AND job_id!=?"
@@ -526,14 +486,8 @@ class Database:
             d["contacts"] = []
         return d
 
-    def save_resolved(
-        self,
-        vacancy_id: int,
-        slug: str,
-        contacts: list,
-        source: str,
-        score: float = 1.0,
-    ) -> None:
+    def save_resolved(self, vacancy_id: int, slug: str, contacts: list,
+                      source: str, score: float = 1.0) -> None:
         """Запомнить контакты вакансии (source: 'free_vacancy' |
         'free_attempt' | 'resolve' | 'reveal' — как добыты)."""
         with _LOCK:
@@ -544,12 +498,9 @@ class Database:
                 " contacts=excluded.contacts, source=excluded.source,"
                 " score=excluded.score, ts=excluded.ts",
                 (
-                    int(vacancy_id),
-                    slug or "",
+                    int(vacancy_id), slug or "",
                     json.dumps(contacts or [], ensure_ascii=False),
-                    source,
-                    float(score),
-                    _now(),
+                    source, float(score), _now(),
                 ),
             )
             self.conn.commit()
@@ -569,24 +520,16 @@ class Database:
         (free_vacancy | free_attempt | resolve): по строке на контакт —
         наблюдаемость «чем достаём контакты» без раскрытия кэша."""
         rows = [
-            (
-                job_id,
-                str(c.get("kind") or ""),
-                str(c.get("value") or ""),
-                str(c.get("display") or ""),
-                origin,
-            )
-            for c in contacts or []
-            if isinstance(c, dict)
+            (job_id, str(c.get("kind") or ""), str(c.get("value") or ""),
+             str(c.get("display") or ""), origin)
+            for c in contacts or [] if isinstance(c, dict)
         ]
         with _LOCK:
             self.conn.execute("DELETE FROM contacts WHERE job_id=?", (job_id,))
             if rows:
                 self.conn.executemany(
                     "INSERT INTO contacts (job_id, kind, value, display, origin)"
-                    " VALUES (?,?,?,?,?)",
-                    rows,
-                )
+                    " VALUES (?,?,?,?,?)", rows)
             self.conn.commit()
 
     def job_contacts(self, job_id: int) -> list[dict]:
@@ -603,8 +546,7 @@ class Database:
         """(T6) Сколько бесплатных попыток /contacts потратили за day (UTC)."""
         with _LOCK:
             row = self.conn.execute(
-                "SELECT used FROM contact_attempts WHERE day=?", (day,)
-            ).fetchone()
+                "SELECT used FROM contact_attempts WHERE day=?", (day,)).fetchone()
         return int(row["used"] or 0) if row else 0
 
     def bump_contact_attempt(self, day: str) -> int:
@@ -617,15 +559,12 @@ class Database:
             )
             self.conn.commit()
             row = self.conn.execute(
-                "SELECT used FROM contact_attempts WHERE day=?", (day,)
-            ).fetchone()
+                "SELECT used FROM contact_attempts WHERE day=?", (day,)).fetchone()
         return int(row["used"] or 0) if row else 0
 
     # ---------- модерация публикаций ----------
 
-    def save_moderation(
-        self, job_id: int, payload: str, mod_status: str = "queue"
-    ) -> None:
+    def save_moderation(self, job_id: int, payload: str, mod_status: str = "queue") -> None:
         """Поставить вакансию в очередь модерации: полный payload карточки
         и статус одним UPDATE (атомарно)."""
         with _LOCK:
@@ -643,9 +582,8 @@ class Database:
             )
             self.conn.commit()
 
-    def mark_posted(
-        self, job_id: int, chan_msg_id: int = 0, post_link: str = ""
-    ) -> None:
+    def mark_posted(self, job_id: int, chan_msg_id: int = 0,
+                    post_link: str = "") -> None:
         """Пост в канале вышел: время + id поста + база ссылок на пост
         («где лежит»: https://t.me/<имя> — закрывать/удалять пост, собирать
         ссылки в дайджестах и витрине). Пусто post_link — канал не
@@ -715,13 +653,9 @@ class Database:
                 " WHERE mod_status != '' GROUP BY mod_status"
             ).fetchall()
         d = {r["mod_status"]: r["n"] for r in rows}
-        return {
-            "queue": d.get("queue", 0),
-            "posted": d.get("posted", 0),
-            "closed": d.get("closed", 0),
-            "deleted": d.get("deleted", 0),
-            "rejected": d.get("no", 0),
-        }
+        return {"queue": d.get("queue", 0), "posted": d.get("posted", 0),
+                "closed": d.get("closed", 0), "deleted": d.get("deleted", 0),
+                "rejected": d.get("no", 0)}
 
     def recent_channel_posts(self, days: int = 7) -> list[dict]:
         """Публикации канала за последние N дней — витрина мини-аппа
@@ -779,9 +713,7 @@ class Database:
                 + by_status.get("skipped_off_industry", 0)
                 + by_status.get("skipped_scam", 0)
                 + by_status.get("skipped_restricted", 0)
-                + by_status.get(
-                    "skipped_not_vacancy", 0
-                )  # посты ТГ-каналов не про вакансии
+                + by_status.get("skipped_not_vacancy", 0)  # посты ТГ-каналов не про вакансии
             ),
             # «Слишком старые»: опубликованы раньше границы свежести — не присылались
             "stale": by_status.get("skipped_stale", 0),
@@ -827,8 +759,7 @@ class Database:
         with _LOCK:
             row = self.conn.execute(
                 "SELECT COUNT(*) AS n FROM jobs WHERE posted_at>=?"
-                " AND mod_status IN ('posted','closed')",
-                (since_iso,),
+                " AND mod_status IN ('posted','closed')", (since_iso,)
             ).fetchone()
         return int(row["n"] or 0)
 
@@ -998,11 +929,7 @@ class Database:
         ]
 
     def save_cat_sub(
-        self,
-        chat_id: int,
-        cats: list | None,
-        kw: str = "",
-        muted: bool = False,
+        self, chat_id: int, cats: list | None, kw: str = "", muted: bool = False,
     ) -> None:
         """Записать/обновить подписку мини-аппа.
 
@@ -1011,9 +938,7 @@ class Database:
         (пустая строка занята совместимостью: пусто = NULL-семантика при
         чтении легаси-строк из ранних попыток).
         """
-        raw = (
-            None if cats is None else json.dumps(sorted(set(cats)), ensure_ascii=False)
-        )
+        raw = None if cats is None else json.dumps(sorted(set(cats)), ensure_ascii=False)
         with _LOCK:
             self.conn.execute(
                 """INSERT INTO cat_subs (chat_id, cats, kw, muted, created_at, updated_at)
@@ -1031,72 +956,11 @@ class Database:
             self.conn.execute("DELETE FROM cat_subs WHERE chat_id=?", (chat_id,))
             self.conn.commit()
 
-    # ---------- голосование вакансий в мини-аппе (job_votes, 26.12) ----------
-
-    def save_vote(self, job_id: int, chat_id: int, voice: str) -> None:
-        """Записать голос пользователя по вакансии: 'up' | 'down' | '' (снять).
-
-        Один человек — один голос на вакансию: PRIMARY KEY(job_id, chat_id),
-        UPSERT перезаписывает прошлый выбор (смена 👍→👎 — тот же эффект).
-        '' — обнуление голоса (строка остаётся, счётчики её не считают;
-        так повторное голосование после снятия не создаёт дублей).
-        """
-        if voice not in ("up", "down", ""):
-            raise ValueError(f"неизвестный голос: {voice!r}")
-        with _LOCK:
-            self.conn.execute(
-                """INSERT INTO job_votes (job_id, chat_id, voice, voted_at)
-                   VALUES (?,?,?,?)
-                   ON CONFLICT(job_id, chat_id) DO UPDATE SET
-                     voice=excluded.voice, voted_at=excluded.voted_at""",
-                (job_id, chat_id, voice, _now()),
-            )
-            self.conn.commit()
-
-    def get_vote(self, job_id: int, chat_id: int) -> str:
-        """Текущий голос пользователя по вакансии: 'up' | 'down' | ''."""
-        with _LOCK:
-            row = self.conn.execute(
-                "SELECT voice FROM job_votes WHERE job_id=? AND chat_id=?",
-                (job_id, chat_id),
-            ).fetchone()
-        return (row["voice"] if row else "") or ""
-
-    def vote_counts(self, job_ids: list[int] | None = None) -> dict[int, dict]:
-        """Счётчики голосов: {job_id: {'up': n, 'down': m}}.
-
-        Без аргумента — все вакансии с голосами; список job_ids — только
-        экспортируемые в витрину (окно 7 дней). Персональные chat_id
-        наружу не отдаём — только суммы.
-        """
-        q = (
-            "SELECT job_id, "
-            "SUM(CASE WHEN voice='up' THEN 1 ELSE 0 END) AS up, "
-            "SUM(CASE WHEN voice='down' THEN 1 ELSE 0 END) AS down "
-            "FROM job_votes WHERE voice IN ('up','down')"
-        )
-        params: list = []
-        if job_ids is not None:
-            if not job_ids:  # пустое окно — считать нечего
-                return {}
-            marks = ",".join("?" * len(job_ids))
-            q += f" AND job_id IN ({marks})"
-            params.extend(job_ids)
-        q += " GROUP BY job_id"
-        with _LOCK:
-            rows = self.conn.execute(q, params).fetchall()
-        return {
-            r["job_id"]: {"up": int(r["up"] or 0), "down": int(r["down"] or 0)}
-            for r in rows
-        }
-
     # ---------- настройки ----------
 
     def get_setting(self, key: str, default: str = "") -> str:
         with _LOCK:
-            row = self.conn.execute(
-                "SELECT value FROM settings WHERE key=?", (key,)
-            ).fetchone()
+            row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set_setting(self, key: str, value: str) -> None:

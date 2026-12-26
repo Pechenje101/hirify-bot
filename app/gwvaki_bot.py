@@ -250,27 +250,6 @@ def _parse_webapp_data(raw: str) -> tuple[list | None, list[str], bool]:
     return cats, kw, muted
 
 
-def _parse_vote_data(raw: str) -> tuple[int | None, str]:
-    """JSON-голос из мини-аппа → (job_id, voice). Контракт (26.12):
-    {vote: {id: int, voice: 'up'|'down'|''}} — '' это снятие голоса.
-    Битые — (None, '')."""
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return None, ""
-    vote = data.get("vote") if isinstance(data, dict) else None
-    if not isinstance(vote, dict):
-        return None, ""
-    try:
-        job_id = int(vote.get("id"))
-    except (TypeError, ValueError):
-        return None, ""
-    voice = str(vote.get("voice") or "")
-    if voice not in ("up", "down", ""):
-        return None, ""
-    return job_id, voice
-
-
 async def start_gwvaki_bot(
     cfg: Config, db: Database | None = None, services=None
 ) -> asyncio.Task | None:
@@ -448,36 +427,15 @@ async def start_gwvaki_bot(
 
     @router.message(F.web_app_data)
     async def _from_app(msg: Message):
-        """Мини-апп прислал sendData. Контракты:
-
-        - {vote: {id, voice}} — ГОЛОС по вакансии (26.12): пишем в
-          job_votes (один человек — один голос, смена/снятие перезапи
-          сат), пересобираем votes.json витрины. Молчим: голос — не чат,
-          подтверждение рисует сам мини-апп (тост в карточке);
-        - {cats, kw, muted} — настройки уведомлений (экран «Мои
-          уведомления», до выреза вкладки 25.12).
-        """
+        """Экран «Мои уведомления» мини-аппа прислал выбор (sendData)."""
         if not db:
-            log.warning("Мини-апп прислал данные, но БД недоступна — не сохранено")
+            log.warning(
+                "Мини-апп прислал настройки, но БД недоступна — выбор не сохранён"
+            )
             await msg.answer(
-                "⚠️ Не получилось сохранить — попробуйте позже.",
+                "⚠️ Не получилось сохранить настройки — попробуйте позже.",
                 reply_markup=app_keyboard(url),
             )
-            return
-        # голос по вакансии: считаем первым — sendData голоса НЕ должен
-        # рисоваться как «настройки сохранены»
-        vjob, vvoice = _parse_vote_data(msg.web_app_data.data)
-        if vjob is not None:
-            try:
-                db.save_vote(vjob, msg.chat.id, vvoice)
-            except ValueError:
-                pass  # мусорный voice уже отфильтрован — на всякий
-            try:  # витрина некритична: не поднялось — молча в лог
-                from .gwvaki_site import push_votes_json
-
-                await push_votes_json(cfg, db)
-            except Exception as e:  # noqa: BLE001
-                log.warning("votes.json после голоса не обновлён: %s", e)
             return
         cats, kw, muted = _parse_webapp_data(msg.web_app_data.data)
         if cats is None:
