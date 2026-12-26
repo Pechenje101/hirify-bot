@@ -795,9 +795,20 @@ def is_industry_stamp(s: str) -> bool:
 
     Нормализация: регистр, пробелы, пунктуация по краям. Двухсловные
     названия с ролью («BETTING TRADER») штампом не бывают — их не трогаем.
+
+    Составные штампы «индустрия / индустрия» (правка 26.12: «FINTECH /
+    CRYPTO» занял заголовок, а должность уехала в компанию) — тоже штамп:
+    каждое слово через «/», «+» или «&» должно быть штампом само по себе
+    («IGAMING / FINTECH», «CRYPTO + WEB3»). Слова роли в состав не
+    допускаются — «BETTING / TRADER» остаётся названием.
     """
     t = " ".join((s or "").lower().split()).strip(_TAG_PUNCT + " .,:;!?-—–|№")
-    return bool(t) and t in _INDUSTRY_STAMPS
+    if not t:
+        return False
+    if t in _INDUSTRY_STAMPS:
+        return True
+    words = [w.strip(_TAG_PUNCT + " .,:;!?-—–|№()+") for w in re.split(r"[/+&]", t)]
+    return len(words) > 1 and all(w in _INDUSTRY_STAMPS for w in words)
 
 
 def looks_like_position(s: str) -> bool:
@@ -918,6 +929,12 @@ def clean_title(title: str) -> str:
         t = _LEAD_NOISE_WORDS_RE.sub("", t)
         t = _TAIL_NOISE_RE.sub("", t)
         t = " ".join(t.split())
+    # «вMercurioGroup» — предлог слипся с брендом (так в посте авторов):
+    # для показа расставляем пробел между висчей кириллической буквой и
+    # последующей латиницей/цифрой («вMeta»→«в Meta»); кириллица после
+    # кириллицы — норма языка, не трогаем
+    t = re.sub(r"(?<=[а-яё])(?=[A-Za-z\d])", " ", t)
+    t = " ".join(t.split())
     # заголовок из цифр и разделителей без единой буквы («2696», «2696/97») —
     # не название: пустая строка, рендеры подставят честное «Вакансия»
     if t and not re.search(r"[A-Za-zА-Яа-яЁё]", t) and re.search(r"\d", t):

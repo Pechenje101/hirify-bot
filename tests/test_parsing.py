@@ -268,3 +268,29 @@ def test_feed_fields_on_vacancy():
     v = Vacancy(job_id=9, slug="s", url="u", feed_key="global", feed_label="🌍 Глобальная удалёнка")
     assert v.feed_key == "global"
     assert "Глобальная" in v.feed_label
+
+
+def test_is_industry_stamp_composite():
+    """Составные штампы «индустрия / индустрия» — тоже штамп (правка 26.12,
+    живой кейс канала: title «FINTECH / CRYPTO», должность в company).
+
+    «/», «+», «&» и слитные формы опознаём; каждое слово должно быть
+    штампом само по себе; слова ролей в состав не допускаются —
+    «BETTING / TRADER» и «Crypto / AI» остаются названиями должностей."""
+    from app.parsing import is_industry_stamp
+
+    # составные штампы
+    assert is_industry_stamp("FINTECH / CRYPTO")
+    assert is_industry_stamp("FINTECH/CRYPTO")          # слитно
+    assert is_industry_stamp("IGAMING / FINTECH")
+    assert is_industry_stamp("CRYPTO + WEB3")
+    assert is_industry_stamp("BETTING & GAMBLING")
+    assert is_industry_stamp(" casino / покер ")         # регистр/края не важны
+    # одиночные — как раньше
+    assert is_industry_stamp("IGAMING")
+    assert not is_industry_stamp("")
+    # НЕ штампы: роли и посторонние слова в составе
+    assert not is_industry_stamp("BETTING TRADER")
+    assert not is_industry_stamp("BETTING / TRADER")
+    assert not is_industry_stamp("Crypto / AI")
+    assert not is_industry_stamp("Casino Product Manager")

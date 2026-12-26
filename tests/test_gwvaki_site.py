@@ -237,3 +237,37 @@ def test_export_repairs_stamp_and_cleans_title():
     assert stamp["company"] == ""      # дубль должности из колонки скрыт
     assert by_id[203]["title"] == "Media Buyer FB (iGaming)"
     db.close()
+
+
+def test_export_repairs_composite_stamp():
+    """Составной штамп «индустрия / индустрия» (26.12, живой кейс канала:
+    «FINTECH / CRYPTO | SENIOR ANALYTICS ENGINEER») — как одиночный IGAMING:
+    должность возвращается в заголовок, составной штамп не занимает title.
+
+    Проверяем оба пути: свежий парсинг (свап в _split_title_company) и
+    легаси-payload из БД (ремонт repair_stamp_title при экспорте)."""
+    tmp = tempfile.mkdtemp()
+    db = Database(str(Path(tmp) / "t.db"))
+    # легаси-запись: сплит до правки оставил штамп в title, должность в company
+    v = parse_vacancy_text(
+        "FINTECH / CRYPTO | SENIOR ANALYTICS ENGINEER\n"
+        "Переезд в ОАЭ; компенсация по итогам интервью.\nПисать: @hr_fc")
+    v.job_id = 205
+    v.title, v.company = "FINTECH / CRYPTO", "SENIOR ANALYTICS ENGINEER"
+    db.add_job(205, "slug5", "https://hirify.me/jobs/slug5",
+               title=v.title, company=v.company, salary=v.salary)
+    db.save_moderation(205, vacancy_to_payload(v))
+    _posted(db, 205, 60)
+
+    # свежий парсинг того же поста — свап срабатывает уже в textparse
+    fresh = parse_vacancy_text(
+        "FINTECH / CRYPTO | SENIOR ANALYTICS ENGINEER\n"
+        "Переезд в ОАЭ; компенсация по итогам интервью.\nПисать: @hr_fc2")
+    assert fresh.title == "SENIOR ANALYTICS ENGINEER", fresh.title
+    assert fresh.company == ""
+
+    cards = build_jobs(db)
+    by_id = {c["id"]: c for c in cards}
+    assert by_id[205]["title"] == "SENIOR ANALYTICS ENGINEER"
+    assert by_id[205]["company"] == ""
+    db.close()
