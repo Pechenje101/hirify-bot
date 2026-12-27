@@ -332,7 +332,19 @@ CATS: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     ("Payments", re.compile(r"payment|платеж|казнач|treasury|выплат", re.I)),
-    ("Sales", re.compile(r"\bsales\b|продаж", re.I)),
+    # Sales + bizdev-семейство (фикс 27.12, жалоба владельца: «Business
+    # Development Manager» — очевидная Sales-вакансия, но подписчику Sales
+    # не пришла: заголовок без слова sales не имел категории вовсе).
+    # Охват: business development / bizdev / BDM / BD / развитие бизнеса.
+    # Роли развития (продукт/персонал) не задеты: нужен «бизнес» рядом.
+    (
+        "Sales",
+        re.compile(
+            r"\bsales\b|продаж|business.?development|\bbd\b|\bbdm\b"
+            r"|biz.?dev|развит[а-яё]*\s+бизнес|бизнес.?девелоп",
+            re.I,
+        ),
+    ),
     (
         "Design",
         re.compile(

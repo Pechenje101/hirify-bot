@@ -59,10 +59,32 @@ def test_job_categories_title_only():
     assert job_categories("Affiliate Manager") == ["Affiliate"]
     assert job_categories("BI Analyst") == ["Analytics"]
     assert job_categories("HR People Partner") == ["HR"]
-    assert job_categories("Business Development Manager") == []
+    # bizdev-семейство — Sales (фикс 27.12, жалоба владельца: BDM не доходил
+    # до подписчиков Sales): полная форма, BDM/BD, BizDev, «развитие бизнеса»
+    assert job_categories("Business Development Manager") == ["Sales"]
+    assert job_categories("Senior BDM в iGaming") == ["Sales"]
+    assert job_categories("Head of Overseas BD (All Regions)") == ["Sales"]
+    assert job_categories("BDM / BizDev Manager") == ["Sales"]
+    assert job_categories("Менеджер по развитию бизнеса") == ["Sales"]
+    assert job_categories("Business Development Manager (Payments)") == [
+        "Payments",
+        "Sales",
+    ]
+    # развитие НЕ-бизнеса остаётся мимо Sales
+    assert job_categories("Product Development Manager") == ["Product"]
+    assert job_categories("Game Developer") == ["Dev"]
     assert job_categories("Ищем медиабайеров в команду") == ["Buyer"]
     assert job_categories("Middle Python Developer") == ["Dev"]
     assert job_categories("") == []
+
+
+def test_sub_matches_bizdev_reaches_sales_subscriber():
+    """Сценарий жалобы 27.12: подписка Sales + вакансия BDM → доставка."""
+    s_sales = {"cats": ["Sales"], "kw": []}
+    assert sub_matches(s_sales, "Business Development Manager")
+    assert sub_matches(s_sales, "Senior BDM (iGaming)")
+    s_dev = {"cats": ["Dev"], "kw": []}
+    assert not sub_matches(s_dev, "Business Development Manager")
 
 
 def test_kw_match_and_sub_matches():
