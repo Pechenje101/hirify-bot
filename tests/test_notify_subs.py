@@ -17,6 +17,7 @@ from app.db import Database  # noqa: E402
 from app.gwvaki_site import (  # noqa: E402
     CATS_LABELS,
     job_categories,
+    job_categories_fallback,
     kw_match,
     notify_markup,
     notify_text,
@@ -85,6 +86,93 @@ def test_sub_matches_bizdev_reaches_sales_subscriber():
     assert sub_matches(s_sales, "Senior BDM (iGaming)")
     s_dev = {"cats": ["Dev"], "kw": []}
     assert not sub_matches(s_dev, "Business Development Manager")
+
+
+def test_job_categories_audit_2712():
+    """Аудит 27.12 (заявка владельца «проверь, нет ли ещё заголовков,
+    которые относятся к категории, но туда не попадают»): 37 из 121 живых
+    вакансий были без категории — расширяем паттерны по разбору каждой."""
+    # SEO / influencer / промо → Marketing
+    assert job_categories("SENIOR SEO") == ["Marketing"]
+    assert job_categories("SEO-специалист (Яндекс / ПФ)") == ["Marketing"]
+    assert job_categories("INFLUENCER MANAGER (STREAMERS)") == ["Marketing"]
+    assert job_categories("Influence Manager") == ["Marketing"]
+    assert job_categories("Promo Manager") == ["Marketing"]
+    assert job_categories("Community & Social Media Lead") == ["Marketing"]
+    # media buying / фармеры → Buyer
+    assert job_categories("HEAD OF MEDIA BUYING") == ["Buyer"]
+    assert job_categories("Media Buying Team | Facebook Ads") == ["Buyer"]
+    assert job_categories("Открыта вакансия фармера (сборщик сетапов)") == ["Buyer"]
+    assert job_categories("Farm Specialist") == []  # голое farm — не роль
+    # VIP-семейство → CRM (retention/LTV игроков)
+    assert job_categories("VIP MANAGER") == ["CRM"]
+    assert job_categories("Senior Premium VIP Manager") == ["CRM"]
+    assert job_categories("VIP Team Lead") == ["CRM"]
+    assert job_categories("Senior VIP-менеджер (iGaming)") == ["CRM"]
+    assert job_categories("Руководитель по развитию VIP-сообщества") == ["CRM"]
+    # аутрич / SDR / мерчанты → Sales
+    assert job_categories("Специалист по аутричу (холодные email-рассылки)") == [
+        "Sales"
+    ]
+    assert job_categories("Менеджер по привлечению мерчантов (SDR)") == ["Sales"]
+    # customer service / оператор чата → Support (НЕ Sales)
+    assert job_categories("Head of Customer Service") == ["Support"]
+    assert job_categories("Оператор чата OnlyFans") == ["Support"]
+    # HRBP → HR (\bhr\b не матчит «hrbp» — граница слова после «hr»)
+    assert job_categories("Senior HRBP") == ["HR"]
+    # художники → Design
+    assert job_categories("IGAMING | 2D ARTIST") == ["Design"]
+    # products во множественном → Product
+    assert job_categories("FINTECH / CRYPTO HEAD OF PRODUCTS") == ["Product"]
+    # корп.безопасность → Compliance, но Security Engineer — Dev-роль
+    assert job_categories("Corporate Security Specialist") == ["Compliance"]
+    assert job_categories("Information Security Officer") == ["Compliance"]
+    assert job_categories("Security Engineer") == ["Dev"]
+    assert job_categories("DevSecOps Engineer") == ["Dev"]
+
+
+def test_job_categories_fallback_by_description():
+    """Фолбэк-аудит 27.12: неинформативный заголовок («Senior / TL
+    (ADULT DATING)» — реально медиабайер) добирает категорию по НАЧАЛУ
+    описания. Заголовок приоритетен; хэштеги из сена вырезаются;
+    общие слова описания не перетягивают роль."""
+    # роль проговорена в описании — категория найдена
+    desc_buyer = (
+        "📍 Формат: Удаленно 💎 Источники: FB/Google. Понимание специфики "
+        "Adult-аудитории и подходов к закупке трафика."
+    )
+    assert job_categories_fallback("Senior / TL (ADULT DATING)", desc_buyer) == [
+        "Buyer"
+    ]
+    # заголовок приоритетен: описания не переопределяют живой заголовок
+    assert job_categories_fallback(
+        "Python Developer", "ищем маркетолога в команду продаж"
+    ) == ["Dev"]
+    # хэштеги — маркетинг автора, не роль: #operations #compliance не делают
+    # из операционного менеджера комплаенс
+    assert (
+        job_categories_fallback(
+            "Operations Manager",
+            "#vacancy #job #operations #compliance #manager Уровень зп: 200000",
+        )
+        == []
+    )
+    # общие слова («команда», «проект», «аналитика») — не роли
+    assert job_categories_fallback("COO (Chief Operating Officer)", "Команда ") == []
+    # пустое описание — остаётся «без категории»
+    assert job_categories_fallback("Operations Manager", "") == []
+
+
+def test_sub_matches_with_description_fallback():
+    """Доставка использует фолбэк: подписка Buyer получает вакансию с
+    неинформативным заголовком, чья роль проговорена в описании."""
+    s_buyer = {"cats": ["Buyer"], "kw": []}
+    desc = "Источник: FB, закупка трафика, связки Adult."
+    assert sub_matches(s_buyer, "Senior / TL (ADULT DATING)", desc)
+    assert not sub_matches(s_buyer, "Senior / TL (ADULT DATING)", "")
+    # подписка «все» по-прежнему не зависит от описания
+    s_all = {"cats": [], "kw": []}
+    assert sub_matches(s_all, "Любая вакансия", "")
 
 
 def test_kw_match_and_sub_matches():

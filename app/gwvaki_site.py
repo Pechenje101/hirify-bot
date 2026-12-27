@@ -305,9 +305,29 @@ async def push_jobs_json(cfg, db: Database) -> bool:
 # порядок витрины (топ чипов витрина считает по частоте, подписка — выбор
 # из всего словаря).
 CATS: list[tuple[str, re.Pattern[str]]] = [
+    # Аудит 27.12 (заявка владельца «проверь, нет ли ещё заголовков, которые
+    # относятся к категории, но туда не попадают»): 37 из 121 живых вакансий
+    # были без категории. Разобрали каждую по заголовку и описанию, паттерны
+    # расширены. Неинформативные заголовки («Senior / TL (ADULT DATING)»)
+    # категорию добирают по описанию — см. job_categories_fallback.
     ("Affiliate", re.compile(r"affiliate|аффил|партнерск|cpa", re.I)),
-    ("Buyer", re.compile(r"buyer|байер|медиаба|арбитраж|traffic|трафик", re.I)),
-    ("CRM", re.compile(r"crm|retention|ретенш|удержан", re.I)),
+    (
+        "Buyer",
+        re.compile(
+            r"buyer|байер|медиаба|arbitrage|арбитраж|traffic|трафик"
+            r"|media.?buy|buying|\bfarm(er|ing)\b|фармер|сборщик\s+сетапов",
+            re.I,
+        ),
+    ),
+    # CRM + VIP-семейство (аудит 27.12): VIP-менеджеры в iGaming работают
+    # на retention/LTV игроков — в живой выгрузке было 7 таких без категории
+    (
+        "CRM",
+        re.compile(
+            r"crm|retention|ретенш|удержан|\bvip\b|вип[ -]?менедж",
+            re.I,
+        ),
+    ),
     (
         "Dev",
         re.compile(
@@ -322,11 +342,21 @@ CATS: list[tuple[str, re.Pattern[str]]] = [
             r"analytic|аналитик|analyst|\bbi\b|\bdata\b|\bsql\b|исследован", re.I
         ),
     ),
-    ("Marketing", re.compile(r"marketing|маркетинг|маркетер|performance|smm", re.I)),
+    # Marketing + SEO/influencer/social/promo (аудит 27.12: SEO-шники,
+    # инфлюенс-менеджеры и промо-менеджеры сидели без категории)
+    (
+        "Marketing",
+        re.compile(
+            r"marketing|маркетинг|маркетер|performance|smm|\bseo\b|сео"
+            r"|influenc|инфлюенс|инфлюент|social.?media|соц[а-яё]*\s+медиа"
+            r"|блогер|стример|promo|промо",
+            re.I,
+        ),
+    ),
     (
         "Product",
         re.compile(
-            r"\bproduct\b|продуктов|продакт|продукт[- ]?менеджер|продукт[- ]?овнер"
+            r"\bproducts?\b|продуктов|продакт|продукт[- ]?менеджер|продукт[- ]?овнер"
             r"|project.?manager|проектн",
             re.I,
         ),
@@ -337,11 +367,14 @@ CATS: list[tuple[str, re.Pattern[str]]] = [
     # не пришла: заголовок без слова sales не имел категории вовсе).
     # Охват: business development / bizdev / BDM / BD / развитие бизнеса.
     # Роли развития (продукт/персонал) не задеты: нужен «бизнес» рядом.
+    # Аудит 27.12 добавил: аутрич/холодные рассылки, SDR, привлечение
+    # мерчантов. «Customer service» — НЕ Sales (это Support).
     (
         "Sales",
         re.compile(
             r"\bsales\b|продаж|business.?development|\bbd\b|\bbdm\b"
-            r"|biz.?dev|развит[а-яё]*\s+бизнес|бизнес.?девелоп",
+            r"|biz.?dev|развит[а-яё]*\s+бизнес|бизнес.?девелоп"
+            r"|аутрич|outreach|\bsdr\b|мерчант|merchant|холодн",
             re.I,
         ),
     ),
@@ -349,17 +382,38 @@ CATS: list[tuple[str, re.Pattern[str]]] = [
         "Design",
         re.compile(
             r"design|дизайн|\bui\b|\bux\b|graphic|графич|brand|бренд|creative"
-            r"|креатив",
+            r"|креатив|\bartist\b|художник|\b2d\b|\b3d\b|иллюстрат",
             re.I,
         ),
     ),
-    ("HR", re.compile(r"\bhr\b|recruit|рекруит|рекрутер|персонал|кадр", re.I)),
+    # HR + HRBP (аудит 27.12: «Senior HRBP» сидел без категории — \bhr\b
+    # не матчит «hrbp»: слово продолжается после «hr»)
+    (
+        "HR",
+        re.compile(
+            r"\bhr(bd|bp|d|p)?\b|recruit|рекруит|рекрутер|персонал|кадр",
+            re.I,
+        ),
+    ),
     (
         "Compliance",
-        re.compile(r"compliance|aml|kyc|комплаенс|risk|риск|legal|юрис", re.I),
+        re.compile(
+            r"compliance|aml|kyc|комплаенс|risk|риск|legal|юрис"
+            r"|(corporate|information|infosec)\.?[\s_-]*security"
+            r"|security\s+(specialist|officer|manager|lead)|head\s+of\s+security"
+            r"|безопасн|взыскан",
+            re.I,
+        ),
     ),
     ("Account", re.compile(r"account|аккаунт", re.I)),
-    ("Support", re.compile(r"support|саппорт|поддержк|helpdesk", re.I)),
+    (
+        "Support",
+        re.compile(
+            r"support|саппорт|поддержк|helpdesk|customer.?service|обслуживан"
+            r"|оператор\s+чата",
+            re.I,
+        ),
+    ),
     (
         "Content",
         re.compile(
@@ -386,6 +440,49 @@ def job_categories(title: str) -> list[str]:
     return [label for label, rx in CATS if rx.search(h)]
 
 
+# Фолбэк-окно описания (аудит 27.12): когда заголовок неинформативен
+# («Senior / TL (ADULT DATING)»), категорию добираем по НАЧАЛУ описания —
+# там авторы постов проговаривают роль («...ищем тимлида медиабайеров»).
+# Только первые 400 символов: дальше у постов идёт «Must Have» и общие
+# слова («команда», «проект»), которые замусорили бы матч.
+FALLBACK_HAY_PREFIX = 400
+
+# Роле-маркеры фолбэка — НАМЕРЕННО уже общих CATS: описание пишут люди,
+# и каждое общее слово («команда», «операции», «проект», «аналитика»)
+# встречается в половине постов. Фолбэк жертвует охватом ради точности:
+# берём только устойчивые самоназвания ролей. «account»/«data» сюда не
+# входят (слишком общие), а «закупка трафика» — вошли (роль медиабайера
+# проговорена так, как её реально пишут).
+FALLBACK_ROLE_MARKERS: list[tuple[str, re.Pattern[str]]] = [
+    ("Buyer", re.compile(r"media.?buy|медиаба|закупк[а-яё]*\s+трафик|фарм", re.I)),
+    ("Sales", re.compile(r"продаж|аутрич|outreach|sdr|мерчант", re.I)),
+    ("Support", re.compile(r"customer.?service|поддержк[а-яё]*\s+клиент", re.I)),
+    ("HR", re.compile(r"рекруит|рекрутер|hrbp", re.I)),
+    ("Dev", re.compile(r"разработчик|backend|frontend|devops", re.I)),
+    ("Marketing", re.compile(r"seo|маркетинг|smm|influenc|инфлюенс", re.I)),
+    ("Payments", re.compile(r"payment|платежн", re.I)),
+    ("CRM", re.compile(r"retention|ретенш", re.I)),
+]
+
+
+def job_categories_fallback(title: str, description: str) -> list[str]:
+    """Категории по заголовку, при пустом результате — добор по началу
+    описания (роле-маркеры FALLBACK_ROLE_MARKERS). Заголовок всегда
+    приоритетен: живые слова роли в нём надёжнее описания (футер «мы —
+    команда специалистов» не перетянет). Хэштеги (#compliance, #job) из
+    сена вырезаются — авторы приписывают их для охвата, не по сути роли.
+    Ничего не нашлось и тут — «без категории» (долюбливается только
+    подписчикам «все»)."""
+    cats = job_categories(title)
+    if cats:
+        return cats
+    hay = _norm_title((description or "")[:FALLBACK_HAY_PREFIX])
+    if not hay:
+        return []
+    hay = re.sub(r"#\w+", " ", hay)  # хэштеги — маркетинг автора, не роль
+    return [label for label, rx in FALLBACK_ROLE_MARKERS if rx.search(hay)]
+
+
 def kw_match(title: str, kw: list[str]) -> bool:
     """Ключевые слова подписчика: AND по заголовку (каждое должно найтись).
     Пусто — ограничений нет."""
@@ -395,16 +492,18 @@ def kw_match(title: str, kw: list[str]) -> bool:
     return all(w.lower().replace("ё", "е") in h for w in kw)
 
 
-def sub_matches(sub: dict, title: str) -> bool:
+def sub_matches(sub: dict, title: str, description: str = "") -> bool:
     """Подписка matчит вакансию? cats=None — не настраивал (никогда);
-    cats=[] — «все категории»; иначе — пересечение с категориями вакансии."""
+    cats=[] — «все категории»; иначе — пересечение с категориями вакансии.
+    Категории вакансии — с фолбэком на описание (аудит 27.12: заголовок
+    может быть неинформативным, роль проговорена в описании поста)."""
     cats = sub.get("cats")
     if cats is None:
         return False
     if cats == []:
         # «все»: ключевые слова всё же режут (тонкая настройка поверх всего)
         return kw_match(title, sub.get("kw") or [])
-    vcats = job_categories(title)
+    vcats = job_categories_fallback(title, description)
     return bool(set(cats) & set(vcats)) and kw_match(title, sub.get("kw") or [])
 
 
@@ -517,7 +616,9 @@ async def notify_subscribers(bot, cfg, db: Database, job_id: int) -> int:
 
     sent = 0
     for s in subs:
-        if not sub_matches(s, title):
+        # описание — фолбэк-сено для категорий (аудит 27.12): заголовок
+        # может быть неинформативен, роль проговорена в тексте поста
+        if not sub_matches(s, title, v.description or ""):
             continue
         try:
             await bot.send_message(
