@@ -47,6 +47,7 @@ from .parsing import (
     Vacancy,
     clean_title,
     is_industry_stamp,
+    normalized_card_facts,
     repair_counter_title,
     repair_stamp_title,
     vacancy_from_payload,
@@ -93,7 +94,13 @@ def _best_contact(v: Vacancy) -> Optional[dict]:
 
 
 def _job_card(row: dict, v: Vacancy, channel: str) -> dict:
-    """Карточка для jobs.json: плоский словарь, удобный для JS мини-аппа."""
+    """Карточка для jobs.json: плоский словарь, удобный для JS мини-аппа.
+
+    normalized_card_facts (28.12): факты, которых не хватило (формат/занятость/
+    текстовая ЗП — «Компенсация по итогам интервью»), добираем из описания,
+    а строки-дубли фактов из описания вычищаем — в витрине та же анти-дубль
+    дисциплина, что и в канальных карточках."""
+    v = normalized_card_facts(v)
     msg_id = int(row.get("chan_msg_id") or 0)
     # пост вакансии мог выйти в ДРУГОЙ канал (публикации до переезда
     # 15.12 жили в @Gambleworkvac) — базу ссылки берём из jobs.post_link,

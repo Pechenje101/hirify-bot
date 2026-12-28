@@ -11,10 +11,17 @@ Telegram недоступны, поэтому «объём» даём панел
 Ритм rich-карточки: заголовок (очищенный clean_title — без эмодзи и
 хэштег-хвостов каналов-источников) → компания · раздел → 💵 зарплата → таблица
 фактов (занятость и грейд — отдельными строками) → разделитель <hr/> → описание
-(тизер + сворачиваемый блок с ПОЛНЫМ текстом) → панель рекрутера →
+(целиком в сворачиваемом блоке, без тизера-дубля над ним) → панель рекрутера →
 сворачиваемые доп. контакты → кнопки-действия → мелкий футер <footer>
 («опубликовано DD.MM.YYYY» — точная дата публикации;
 без упоминания источника: карточка самодостаточна, весь текст вакансии внутри).
+
+АНТИ-ДУБЛИ (правка 28.12, заявка владельца: «нужно чтобы инфа не повторялась
+несколько раз в карточке»): перед рендером normalized_card_facts добирает
+факты из тела вакансии (формат/занятость/текстовая ЗП — «Компенсация по итогам
+интервью») и вычищает из описания строки, состоящие только из этих фактов
+(«Remote, Full-time | Компенсация…», «Work mode: Remote», «ЗП: Обсуждаемо»):
+важная инфа живёт под заголовком ОДИН раз, описание — только содержательное.
 Тонкая линия <hr/> и приглушённый <footer> — поддерживаются Rich HTML
 (Bot API 10.1–10.3) и дают «дыхание» композиции без CSS.
 
@@ -30,7 +37,7 @@ html (Bot API 10.1+), поэтому описание уходит целико�
 
 Два формата из одних данных:
 1. Rich Message (Bot API 10.1+, поле html): h3-заголовок, компактная таблица
-   фактов, тизер + сворачиваемое ПОЛНОЕ описание, панель контакта, tg-кнопки, футер.
+   фактов, сворачиваемое ПОЛНОЕ описание, панель контакта, tg-кнопки, футер.
 2. Классический parse_mode=HTML + InlineKeyboardMarkup — работает у всех;
    факты и контакт тоже панелями-цитатами (blockquote поддерживается).
 """
@@ -40,7 +47,7 @@ import html as html_mod
 import re
 from datetime import date
 
-from .parsing import TGContact, Vacancy, clean_title
+from .parsing import TGContact, Vacancy, clean_title, normalized_card_facts
 
 E = html_mod.escape
 
@@ -241,20 +248,18 @@ def _extra_contacts(v: Vacancy, cap: int = 5) -> list[TGContact]:
 
 
 def _recruiter_panel_rich(primary: TGContact) -> str:
-    """Панель контакта рекрутера (blockquote — подложка с акцентом в клиентах)."""
+    """Панель контакта рекрутера (blockquote — подложка с акцентом в клиентах).
+
+    Кто перед нами — контакт; КАК написать — кнопка ниже, повторять её
+    текст в панели не нужно (правка 28.12: инфа не дублируется)."""
     if primary.kind == "channel":
         return (
-            f"<blockquote>👤 Канал рекрутера: <b>{E(_contact_name(primary))}</b><br/>"
-            f"Кнопка ниже откроет пост с контактами</blockquote>"
+            f"<blockquote>👤 Канал рекрутера: <b>{E(_contact_name(primary))}</b></blockquote>"
         )
     if primary.kind == "user_id":
-        return (
-            "<blockquote>👤 <b>Прямой контакт рекрутера</b><br/>"
-            "Кнопка ниже откроет чат в Telegram одним касанием</blockquote>"
-        )
+        return "<blockquote>👤 <b>Прямой контакт рекрутера</b></blockquote>"
     return (
-        f"<blockquote>👤 Рекрутер: <b>{E(_contact_name(primary))}</b><br/>"
-        f"Написать — кнопка ниже, чат откроется сразу</blockquote>"
+        f"<blockquote>👤 Рекрутер: <b>{E(_contact_name(primary))}</b></blockquote>"
     )
 
 
@@ -264,15 +269,18 @@ def render_rich_html(v: Vacancy, limit: int | None = None) -> str:
     """HTML для InputRichMessage.html (Bot API 10.1+).
 
     Слои карточки (сверху вниз): заголовок → компания · раздел → зарплата →
-    таблица-панель фактов → <hr/> → описание (тизер + сворачиваемый блок
-    с ПОЛНЫМ текстом) → панель рекрутера → сворачиваемые доп. контакты →
-    кнопки-действия → <footer> со свежестью.
+    таблица-панель фактов → <hr/> → описание (целиком в сворачиваемом <details>,
+    без тизера-дубля) → панель рекрутера → сворачиваемые доп. контакты →
+    кнопки-действия → <footer> со свежестью. Сначала normalized_card_facts:
+    факты добираются из описания, а строки-дубли фактов из него вычищаются
+    (инфа не повторяется в карточке несколько раз).
 
     limit=None (по умолчанию) — автобюджет: описание целиком (до ~30 000
     символов), при выходе за лимит Bot API 32768 символов html — ужимаем
     описание и пересобираем. Явный limit — жёсткий потолок описания
     (для тестов и превью).
     """
+    v = normalized_card_facts(v)
     desc_limit = RICH_DESCRIPTION_LIMIT if limit is None else max(0, limit)
     html = _rich_impl(v, desc_limit)
     if limit is None:
@@ -308,17 +316,16 @@ def _rich_impl(v: Vacancy, desc_limit: int) -> str:
         parts.append(f"<table compact>{tr}</table>")
         parts.append("<hr/>")  # тонкий разделитель: факты закончились, дальше — о работе
 
-    # --- описание: тизер + сворачиваемый полный текст ---
+    # --- описание: ЦЕЛИКОМ в сворачиваемом блоке, без тизера-дубля над ним
+    #     (свёрнутый <details> уже показывает начало текста; короткое описание
+    #     раскрывать нечего — идёт простым абзацем) ---
     full = _description_paragraphs(v.description, desc_limit)
     if full:
-        teaser = _teaser(full)
         body = E(full).replace(chr(10), "<br/>")
-        if teaser and teaser != full:
-            parts.append(f"<p>{E(teaser)}</p>")
-            if len(full) > len(teaser) + 80:
-                parts.append(f"<details><summary>Показать полное описание</summary>{body}</details>")
+        if len(full) > 220 or "\n\n" in full:
+            parts.append(f"<details><summary>Показать полное описание</summary>{body}</details>")
         else:
-            parts.append(f"<details><summary>Описание вакансии</summary>{body}</details>")
+            parts.append(f"<p>{body}</p>")
 
     # --- панель контакта рекрутера ---
     primary = v.primary_contact
@@ -362,10 +369,15 @@ def render_classic_html(v: Vacancy, limit: int | None = None) -> str:
     рисуют цитату с фоном и акцентной полосой), описание — сворачиваемой
     цитатой <blockquote expandable>, ПОЛНОЕ, сколько влезло в сообщение.
 
+    Сначала normalized_card_facts: факты добираются из описания (формат/
+    занятость/текстовая ЗП), строки-дубли фактов вычищаются — инфа не
+    повторяется в карточке несколько раз (правка 28.12).
+
     limit=None (по умолчанию) — автобюджет под лимит sendMessage: 4096
     символов видимого текста (теги не считаются, экранированные entities —
     считаются). Явный limit — жёсткий потолок описания (тесты/превью).
     """
+    v = normalized_card_facts(v)
     desc_limit = CLASSIC_TEXT_LIMIT if limit is None else max(0, limit)
     text = _classic_impl(v, desc_limit)
     if limit is None:
@@ -396,18 +408,19 @@ def _classic_impl(v: Vacancy, desc_limit: int) -> str:
             "<blockquote>" + "\n".join(f"{lbl} — {val}" for lbl, val in rows) + "</blockquote>"
         )
 
-    # описание: тизер + expandable-цитата с ПОЛНЫМ текстом
+    # описание: ЦЕЛИКОМ в разворачиваемой цитате — без тизера-дубля над ней
+    # (свёрнутая цитата уже показывает начало текста; короткое описание
+    # раскрывать нечего — идёт простым текстом)
     full = _description_paragraphs(v.description, desc_limit)
     if full:
-        teaser = _teaser(full)
         esc = E(full)
-        if teaser and teaser != full and len(full) > len(teaser) + 80:
-            lines.append(E(teaser))
+        if len(full) > 220 or "\n\n" in full:
             lines.append("<blockquote expandable>" + esc + "</blockquote>")
         else:
             lines.append(esc)
 
-    # контакт — тоже панелью
+    # контакт — тоже панелью: КТО перед нами; действие не дублируем —
+    # кнопка ниже уже пишет рекрутеру (правка 28.12: без повтора инфы)
     primary = v.primary_contact
     if primary:
         if primary.kind == "channel":
@@ -416,10 +429,7 @@ def _classic_impl(v: Vacancy, desc_limit: int) -> str:
                 f'<a href="{E(primary.url, quote=True)}">открыть пост с контактами</a>'
             )
         elif primary.kind == "username":
-            panel = (
-                f"👤 Рекрутер — <b>{E(primary.display)}</b> · "
-                f'<a href="{E(primary.url, quote=True)}">написать в Telegram</a>'
-            )
+            panel = f"👤 Рекрутер — <b>{E(primary.display)}</b>"
             more = _extra_contacts(v)
             if more:
                 panel += "\nЕщё: " + " · ".join(
@@ -428,7 +438,7 @@ def _classic_impl(v: Vacancy, desc_limit: int) -> str:
             lines.append("<blockquote>" + panel + "</blockquote>")
         else:
             lines.append(
-                "<blockquote>👤 <b>Прямой контакт рекрутера</b> — кнопка ниже откроет чат в Telegram</blockquote>"
+                "<blockquote>👤 <b>Прямой контакт рекрутера</b> — кнопка ниже откроет чат</blockquote>"
             )
 
     footer = _footer_line(v)

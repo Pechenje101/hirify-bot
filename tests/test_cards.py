@@ -45,7 +45,9 @@ def test_rich_html_structure():
     # описание сворачивается
     assert "<details><summary>" in html
     # контакт-панель (blockquote = подложка с акцентом в клиентах) и кнопки-действия
-    assert "<blockquote>👤 Рекрутер: <b>@demo_recruiter</b><br/>" in html
+    # (28.12: панель показывает ТОЛЬКО контакт — действие не дублируем, оно в кнопке)
+    assert "<blockquote>👤 Рекрутер: <b>@demo_recruiter</b></blockquote>" in html
+    assert "Кнопка ниже откроет" not in html and "Написать — кнопка" not in html
     assert '<tg-button type="url" style="success" url="https://t.me/demo_recruiter">Написать рекрутеру</tg-button>' in html
     # ровно одна кнопка-действие (решение 13.11: копирование убрано)
     # удалённые кнопки действительно удалены
@@ -203,7 +205,6 @@ def test_classic_html():
     html = render_classic_html(DEMO)
     assert html.startswith("<b>")
     assert "<b>Senior Solidity Engineer (Demo)</b>" in html
-    assert 'href="https://t.me/demo_recruiter"' in html
     # шапка и зарплата (💵 — якорь для глаза, заголовок и зарплата больше не сливаются)
     assert "💵 <b>4 500 – 6 500 USD/мес</b>" in html
     assert "Глобальная удалёнка" in html
@@ -212,9 +213,12 @@ def test_classic_html():
     assert "<blockquote>Формат — Global Remote\nЛокация — из любой точки мира" in html
     assert "Навыки — solidity" in html
     assert "Опубликовано" not in html
-    # контакт — тоже панелью, с доп. контактами внутри
+    # контакт — панелью КТО перед нами (28.12: «написать в Telegram» больше не
+    # дублируем — то же действие делает единственная кнопка под карточкой);
+    # доп. контакты — ссылками внутри той же панели
     assert "<blockquote>👤 Рекрутер — <b>@demo_recruiter</b>" in html
     assert "Ещё: <a href=\"https://t.me/chaindemo_hr\">@chaindemo_hr</a>" in html
+    assert "написать в Telegram" not in html
     # дата в футере — точная дата публикации
     assert "11.11.2026" in html and "опубликовано" in html
     # сдержанный футер (только дата публикации) и никаких rich-тегов
@@ -412,6 +416,213 @@ def test_clean_title_channel_counter():
     # настоящие названия с цифрами не трогаем
     assert clean_title("2027 FP&A Intern (Crypto)") == "2027 FP&A Intern (Crypto)"
     assert clean_title("2D Artist (iGaming)") == "2D Artist (iGaming)"
+
+
+# ------------------------------------------- анти-дубли фактов (28.12)
+# Жалоба владельца на карточку CRM MANAGER в канале: строка
+# «Remote, Full-time | Компенсация по итогам интервью» повторялась в карточке
+# ТРИЖДЫ (панель фактов + тизер + свёрнутое описание), а ЗП вообще не была
+# извлечена из тела вакансии. Новые правила: факты добираются из описания,
+# строки-дубли вычищаются, описание — один разворачиваемый блок.
+
+def _crm_vacancy():
+    """Миниатюра вакансии с живого скриншота канала (28.12)."""
+    from app.parsing import TGContact, Vacancy
+
+    return Vacancy(
+        job_id=42, slug="crm", url="",
+        title="CRM MANAGER", salary="", work_format="", employment_type="",
+        description=(
+            "Remote, Full-time | Компенсация по итогам интервью\n\n"
+            "Ищем CRM-менеджера в iGaming-проект: возьмёт на себя коммуникации "
+            "с игроками от регистрации до удержания.\n\n"
+            "Что делать:\n"
+            "• Развивать CRM-стратегию и повышать LTV\n"
+            "• Запускать кампании в email, SMS, push и in-app\n\n"
+            "Рекрутер: @HR_Anastasia_pro"
+        ),
+        date_posted="2026-12-28",
+        contacts=[TGContact("username", "HR_Anastasia_pro", "@HR_Anastasia_pro",
+                            "https://t.me/HR_Anastasia_pro", "body")],
+    )
+
+
+def test_crm_case_no_triple_duplication():
+    """Кейс со скриншота: ЗП добрана из описания, строка-факт вычищена,
+    каждый факт в карточке ровно один раз."""
+    v = _crm_vacancy()
+    classic = render_classic_html(v)
+    # ЗП извлеклась текстом и живёт в 💵-строке — один раз
+    assert "💵 <b>Компенсация по итогам интервью</b>" in classic
+    assert classic.count("Компенсация по итогам интервью") == 1
+    # формат/занятость добраны и показаны панелью фактов — по одному разу
+    assert "Формат — Remote" in classic and "Занятость — Full-time" in classic
+    assert classic.count("Remote") == 1 and classic.count("Full-time") == 1
+    # строка-дубль исчезла из описания
+    assert "Remote, Full-time" not in classic
+    # содержательный текст на месте
+    assert "Ищем CRM-менеджера" in classic and "LTV" in classic
+    # контакт один раз (панель), дата и разворачиваемое описание на месте
+    assert classic.count("@HR_Anastasia_pro") == 1
+    assert "<blockquote expandable>" in classic
+    assert "опубликовано 28.12.2026" in classic
+
+
+def test_rich_card_same_anti_dupe_discipline():
+    """Rich-карточка: та же дисциплина — без тизера-дубля над <details>."""
+    v = _crm_vacancy()
+    rich = render_rich_html(v)
+    assert "Remote, Full-time" not in rich
+    assert rich.count("Компенсация по итогам интервью") == 1
+    assert "<details><summary>Показать полное описание</summary>" in rich
+    # тизера-дубля над сворачиваемым блоком больше нет
+    head = rich.split("<details>", 1)[0]
+    assert "Ищем CRM-менеджера" not in head
+
+
+def test_no_teaser_duplication():
+    """Длинное описание с абзацами: первый абзац встречается в карточке
+    ОДИН раз (внутри сворачиваемого блока), а не тизером + блоком."""
+    from app.parsing import TGContact, Vacancy
+
+    first_para = "Первый абзац с общей информацией о роли в команде."
+    v = Vacancy(
+        job_id=45, slug="t", url="",
+        title="Title Only", description="\n\n".join(
+            [first_para] + [f"Раздел {i}." + " подробности " * 8 for i in range(20)]
+        ),
+        contacts=[TGContact("username", "hr_t", "@hr_t", "https://t.me/hr_t", "contacts")],
+    )
+    classic = render_classic_html(v)
+    rich = render_rich_html(v)
+    assert classic.count("Первый абзац") == 1
+    assert rich.count("Первый абзац") == 1
+    assert "<blockquote expandable>" in classic and "<details>" in rich
+
+
+def test_labeled_fact_lines_deduped_and_backfilled():
+    """Метки живых вакансий: «ЗП: Обсуждаемо», «Занятость: Full-time»,
+    «Work mode: Remote» — в поля карточки, из описания вычищены."""
+    from app.parsing import TGContact, Vacancy
+
+    v = Vacancy(
+        job_id=46, slug="l", url="", title="Head of Payment",
+        description=(
+            "ЗП: Обсуждаемо\n"
+            "Занятость: Full-time\n"
+            "Work mode: Remote\n\n"
+            "Обязанности:\n"
+            "— Развитие платёжных направлений\n"
+            "— Управление командой\n\n"
+            "Зарплата: 4 500 – 6 500 USD/мес"
+        ),
+        contacts=[TGContact("username", "hr_l", "@hr_l", "https://t.me/hr_l", "contacts")],
+    )
+    classic = render_classic_html(v)
+    # факт добран из описания и показан в шапке
+    assert "💵 <b>Обсуждаемо</b>" in classic
+    assert "Занятость — Full-time" in classic and "Формат — Remote" in classic
+    # служебные строки-метки вычищены из описания
+    assert "ЗП:" not in classic and "Work mode" not in classic and "Занятость:" not in classic
+    assert classic.count("Remote") == 1 and classic.count("Full-time") == 1
+    # содержательное на месте
+    assert "Развитие платёжных направлений" in classic
+
+
+def test_numeric_salary_line_deduped():
+    """Числовая ЗП в описании повторяет 💵-строку — строка вычищается,
+    число остаётся в карточке один раз."""
+    from app.parsing import TGContact, Vacancy
+
+    v = Vacancy(
+        job_id=47, slug="n", url="", title="Dev",
+        salary="4 500 – 6 500 USD/мес",
+        description=(
+            "Классный продукт и команда.\n\n"
+            "Зарплата: 4 500 – 6 500 USD/мес\n\n"
+            "Обязанности: разработка и ревью."
+        ),
+        contacts=[TGContact("username", "hr_n", "@hr_n", "https://t.me/hr_n", "contacts")],
+    )
+    classic = render_classic_html(v)
+    assert classic.count("4 500 – 6 500") == 1
+    assert "Зарплата:" not in classic
+    assert "Обязанности: разработка" in classic
+
+
+def test_facts_only_description_leaves_no_description_block():
+    """Описание целиком из фактов — блока описания нет вовсе; факты в шапке."""
+    from app.parsing import TGContact, Vacancy
+
+    v = Vacancy(
+        job_id=48, slug="f", url="", title="Sales Manager",
+        description="Remote\nFull-time\nЗП: Обсуждаемо",
+        contacts=[TGContact("username", "hr_f", "@hr_f", "https://t.me/hr_f", "contacts")],
+    )
+    classic = render_classic_html(v)
+    assert "Формат — Remote" in classic and "Занятость — Full-time" in classic
+    assert "Обсуждаемо" in classic
+    assert "expandable" not in classic  # блока описания нет — пустого не рисуем
+
+
+def test_facts_line_with_extra_words_is_kept():
+    """Содержательные строки не трогаем: у них есть слова помимо фактов."""
+    from app.parsing import TGContact, Vacancy
+
+    v = Vacancy(
+        job_id=49, slug="s", url="", title="Support Specialist",
+        work_format="Remote", salary="1 000 – 1 000 USD",
+        description=(
+            "Обязанности:\n"
+            "— Консультировать игроков в чате\n"
+            "— Удалённая работа из любой точки мира, график 5/2\n"
+            "Оплата в USDT\n"
+            "Опыт работы с коллегами из разных команд\n"
+            "@support_hr"
+        ),
+        contacts=[TGContact("username", "support_hr", "@support_hr",
+                            "https://t.me/support_hr", "body")],
+    )
+    classic = render_classic_html(v)
+    for keep in ("Консультировать игроков", "график 5/2", "Оплата в USDT",
+                 "Опыт работы с коллегами"):
+        assert keep in classic, f"содержательная строка потеряна: {keep}"
+    assert classic.count("1 000 – 1 000 USD") == 1
+    assert classic.count("@support_hr") == 1
+
+
+def test_normalized_card_facts_does_not_mutate_source():
+    """Рендер не мутирует исходную вакансию: дедуп-хэш и матчинг категорий
+    читают сырые поля — рендер лепит копию."""
+    from app.parsing import dedup_hash, normalized_card_facts
+
+    v = _crm_vacancy()
+    before = (v.title, v.salary, v.work_format, v.employment_type, v.description)
+    h_before = dedup_hash(v)
+    render_classic_html(v)
+    render_rich_html(v)
+    assert (v.title, v.salary, v.work_format, v.employment_type, v.description) == before
+    assert dedup_hash(v) == h_before
+    nv = normalized_card_facts(v)
+    assert nv.salary == "Компенсация по итогам интервью"
+    assert nv.work_format == "Remote" and nv.employment_type == "Full-time"
+    assert "Remote, Full-time" not in nv.description
+
+
+def test_text_salary_extraction():
+    """Текстовая ЗП: фраза целиком и значение метки."""
+    from app.parsing import text_salary
+
+    assert text_salary("Компенсация по итогам интервью") == \
+        "Компенсация по итогам интервью"
+    assert text_salary("зарплата по итогам собеседования") == \
+        "Зарплата по итогам собеседования"
+    assert text_salary("ЗП: Обсуждаемо") == "Обсуждаемо"
+    assert text_salary("Salary: negotiable") == "Negotiable"
+    assert text_salary("обсуждается на собеседовании") == \
+        "Обсуждается на собеседовании"
+    assert text_salary("Зарплата: 4 500 – 6 500 USD/мес") == ""   # числа — не сюда
+    assert text_salary("") == ""
 
 
 def test_render_uses_clean_title_everywhere():

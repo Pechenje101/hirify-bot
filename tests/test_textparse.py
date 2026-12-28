@@ -322,3 +322,78 @@ def test_long_first_line_cut_at_word_boundary():
             "международную FinTech-компанию с офисом в Лимасоле")
     v = parse_vacancy_text(line + "\nОбязанности: продажи B2B.\nПисать: @hr_long")
     assert v.title == "Ищем Business Development Manager (B2B Sales / Hunter)"
+
+
+# ------------------------------------------- метки фактов (28.12)
+# Жалоба владельца: «не всегда из тела вакансии достаётся всё нужное —
+# Формат, ЗП, занятость и т.д.» Метки «ЗП: …», «Формат: …», «Занятость: …»,
+# «Рекрутер: @hr» теперь уходят в ПОЛЯ карточки, а строки — из описания.
+
+def test_salary_format_employment_labels_become_fields():
+    v = parse_vacancy_text(
+        "Media Buyer\n"
+        "ЗП: Обсуждаемо\n"
+        "Формат: Remote\n"
+        "Занятость: Full-time\n"
+        "Обязанности:\n"
+        "— Лить трафик на гемблинг-офферы\n"
+        "Рекрутер: @hr_label\n"
+    )
+    assert v.salary == "Обсуждаемо"
+    assert v.work_format == "Remote"
+    assert v.employment_type == "Full-time"
+    # строки-метки ушли из описания в поля
+    assert "ЗП:" not in v.description and "Формат:" not in v.description
+    assert "Занятость:" not in v.description
+    assert "Рекрутер:" not in v.description
+    # содержательное — на месте
+    assert "Лить трафик" in v.description
+    # контакт из «Рекрутер: …» собран как обычно
+    assert any(c.value == "hr_label" for c in v.contacts)
+
+
+def test_textual_salary_phrase_from_body():
+    # «Компенсация по итогам интервью» — ЗП без числа, как в карточке
+    # CRM MANAGER из жалобы владельца 28.12
+    v = parse_vacancy_text(
+        "CRM MANAGER\n"
+        "Remote, Full-time | Компенсация по итогам интервью\n"
+        "Ищем CRM-менеджера в iGaming-проект, комьюнити и удержание игроков.\n"
+        "Писать: @hr_crm\n"
+    )
+    assert v.salary == "Компенсация по итогам интервью"
+    assert v.work_format == "Remote" and v.employment_type == "Full-time"
+    assert "Ищем CRM-менеджера" in v.description
+    # payload хранит сырой текст (дедуп-хэш/категории), а рендер вычищает
+    # строку-дубль — в КАРТОЧКЕ факта не видно дважды
+    from app.cards import render_classic_html
+    assert "Remote, Full-time | Компенсация" not in render_classic_html(v)
+    assert "Компенсация по итогам интервью" in render_classic_html(v)
+
+
+def test_numeric_salary_label_parsed_canonically():
+    v = parse_vacancy_text(
+        "QA Engineer\nЗП: 3-5k$\nТесты, автотесты. Писать: @hr_qa\n"
+    )
+    assert v.salary == "3 000 – 5 000 $"   # канонический вид, не сырая метка
+    assert "ЗП" not in v.description
+
+
+def test_contact_label_without_mention_keeps_line():
+    # «Писать: в личку» без упоминания — строку не теряем
+    v = parse_vacancy_text(
+        "Support Agent\nЗанятость: part-time\nПисать: в личку канала\nОтклик: @hr_s\n"
+    )
+    assert v.employment_type == "Part-time"
+    assert "в личку канала" in v.description
+    assert "Занятость" not in v.description
+    assert any(c.value == "hr_s" for c in v.contacts)
+
+
+def test_employment_label_wins_over_body_scan():
+    v = parse_vacancy_text(
+        "Trader\nЗанятость: Contract\nФормат работы: гибрид\nДежурства 5/2. Писать: @hr_w\n"
+    )
+    assert v.employment_type == "Contract"
+    assert v.work_format == "Hybrid"
+    assert "Дежурства 5/2" in v.description

@@ -9,8 +9,12 @@
   « | », « — », « – », « @ » правая часть идёт в компанию;
 - зарплата: диапазоны и «от/до», валюты ($ USD USDT USDC ₽ RUB EUR UAH), суффиксы
   k/к/тыс («3-5k$», «от 150к», «100 000 ₽/мес», «$25/час»), период (/мес, /час…);
-- формат работы: удалёнка/гибрид/офис (переиспользуем detect_work_format);
-- занятость: full-time / part-time / контракт / стажировка;
+  плюс ТЕКСТОВЫЕ формулировки — «Компенсация по итогам интервью», «ЗП: Обсуждаемо»,
+  «зарплата по итогам собеседования» (правка 28.12: раньше такая ЗП оставалась
+  жить только внутри описания и терялась при вычистке дублей);
+- формат работы: удалёнка/гибрид/офис (переиспользуем detect_work_format),
+  в т.ч. из меток «Формат: …» / «Work mode: …»;
+- занятость: full-time / part-time / контракт / стажировка, в т.ч. из «Занятость: …»;
 - грейд: Junior / Middle / Senior / Lead / Principal (латиница и кириллица);
 - локация: строки «Локация: …» / «Location: …» / «📍 …»;
 - скиллы: словарь ~90 популярных технологий (крипто/web3 + общий IT) + хэштеги;
@@ -28,6 +32,7 @@ import zlib
 from datetime import date
 
 from .parsing import (
+    EMPLOYMENT_TOKENS,
     MENTION_BLOCKLIST,
     MENTION_RE,
     TELEGRAM_LINK_RE,
@@ -42,6 +47,7 @@ from .parsing import (
     is_industry_stamp,
     list_items_after as _list_items_after,
     looks_like_position,
+    text_salary,
 )
 
 # ---------------------------------------------------------------- числa
@@ -170,11 +176,27 @@ def parse_salary(text: str) -> str:
 
 # ---------------------------------------------------------------- заголовок
 
-# Явные метки строк «Поля: значение» — вытаскиваем значение, строку убираем из описания
+# Явные метки строк «Поля: значение» — вытаскиваем значение, строку убираем из описания.
+# 28.12: не всегда из тела вакансии достаётся всё нужное (формат, ЗП, занятость) —
+# теперь и ЭТИ поля разбираются из меток: «ЗП: Обсуждаемо», «Формат: Remote»,
+# «Занятость: Full-time», «Рекрутер: @hr» (жалоба владельца на карточку CRM MANAGER,
+# где ЗП «Компенсация по итогам интервью» осталась жить только внутри описания).
 _LABEL_RE = {
     "title": re.compile(r"(?i)^\s*(?:должность|позиция|вакансия|title|position|role)\s*[::]\s*(.+)$"),
     "company": re.compile(r"(?i)^\s*(?:компания|работодатель|company|employer|от\s+компании)\s*[::]\s*(.+)$"),
     "location": re.compile(r"(?i)^\s*(?:📍|🌍|🗺)?\s*(?:локация|город|место|location|city|place)\s*[::]\s*(.+)$"),
+    "salary": re.compile(
+        r"(?i)^\s*(?:зп|зарплат\w*|зарплатная\s+вилка|вилка|компенсац\w+|оплата(?:\s+труда)?|salary|pay)"
+        r"\s*[::]\s*(.+)$"),
+    "format": re.compile(
+        r"(?i)^\s*(?:формат(?:\s+(?:работы|труда))?|work\s+mode|work\s+format)\s*[::]\s*(.+)$"),
+    "employment": re.compile(
+        r"(?i)^\s*(?:занятость|тип\s+занятости|employment(?:\s+type)?)\s*[::]\s*(.+)$"),
+    # контакт: строку убираем, только если в значении есть упоминание/ссылка —
+    # иначе «Писать: в личку» теряет текст, не дав ничего взамен
+    "contact": re.compile(
+        r"(?i)^\s*(?:рекрутер|кадровик|hr|контакт\w*|contact|кому\s+писать|куда\s+писать|"
+        r"отклик\w*|связ[ьъ]|писать|резюме|cv)\s*[::]\s*(.+)$"),
 }
 # «в компанию X» / «от компании X» прямо в тексте
 _COMPANY_INLINE_RE = re.compile(r"(?i)(?:в|от)\s+компани[июя]\s+([A-Za-zА-Яа-яЁё0-9&.\- ]{2,40})")
@@ -216,18 +238,13 @@ def _split_title_company(header: str) -> tuple[str, str]:
 
 # ---------------------------------------------------------------- грейд/занятость
 
+# Грейд — как раньше; занятость — общими EMPLOYMENT_TOKENS из parsing
 _GRADE_TOKENS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?i)\b(?:principal|head\s+of)\b"), "Principal"),
     (re.compile(r"(?i)\blead\b|\b(?:тех)?лид\w*\b"), "Lead"),
     (re.compile(r"(?i)\b(?:senior|sen\b|сень\w*|синь\w*)\b"), "Senior"),
     (re.compile(r"(?i)\b(?:middle|mid\b|мид\w*)\b"), "Middle"),
     (re.compile(r"(?i)\b(?:junior|jun\b|джун\w*|intern|стаж[её]р\w*|trainee)\b"), "Junior"),
-]
-_EMPLOYMENT_TOKENS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"(?i)\b(?:full[-\s]?time|полн\w*\s+занят\w*|fulltime)\b"), "Full-time"),
-    (re.compile(r"(?i)\b(?:part[-\s]?time|частичн\w*\s+занят\w*|parttime)\b"), "Part-time"),
-    (re.compile(r"(?i)\b(?:contract|контракт\w*|подряд)\b"), "Contract"),
-    (re.compile(r"(?i)\b(?:internship|стажировка)\b"), "Internship"),
 ]
 
 # ---------------------------------------------------------------- скиллы
@@ -377,21 +394,33 @@ def parse_vacancy_text(
     lines = _clean_lines(text)
     body = "\n".join(lines)
     title, company, location = "", "", ""
+    labeled_salary = labeled_format = labeled_employment = ""
     desc_lines = list(lines)
 
-    # 1) явные метки («Должность: …», «Компания: …», «Локация: …») — строка уходит из описании
+    # 1) явные метки («Должность: …», «Компания: …», «Локация: …», «ЗП: …»,
+    #    «Формат: …», «Занятость: …», «Рекрутер: @hr») — строка уходит из описания
+    #    в ПОЛЕ карточки: важная инфа живёт под заголовком, а не в теле (28.12)
     for key, rx in _LABEL_RE.items():
         for i, ln in enumerate(desc_lines):
             m = rx.match(ln)
             if not m:
                 continue
-            val = clip_title(m.group(1), 60)
+            val = (m.group(1) or "").strip()
+            if key == "contact" and not re.search(r"@[\w]|t\.me|tg://|https?://", val):
+                continue  # без упоминания/ссылки строку не теряем («Писать: в личку»)
+            val = clip_title(val, 60)
             if key == "title" and not title:
                 title = val
             elif key == "company" and not company:
                 company = val
             elif key == "location" and not location:
                 location = val
+            elif key == "salary" and not labeled_salary:
+                labeled_salary = val
+            elif key == "format" and not labeled_format:
+                labeled_format = val
+            elif key == "employment" and not labeled_employment:
+                labeled_employment = val
             desc_lines[i] = ""  # consumed
             break
 
@@ -455,19 +484,28 @@ def parse_vacancy_text(
         # в шапке карточки выглядит обрывом посреди слова
         title = clip_title(first, 60) or "Вакансия"
 
-    # 4) зарплата / формат / грейд / занятость / скиллы / контакты
-    salary = parse_salary(body)
-    work_format = detect_work_format(body)
+    # 4) зарплата / формат / грейд / занятость / скиллы / контакты.
+    #    ЗП — каскад: числовой парсер по МЕТКЕ («ЗП: 3-5k$» → канонично) →
+    #    значение метки как есть («ЗП: Обсуждаемо») → числовой парсер по всему
+    #    тексту → текстовая фраза («Компенсация по итогам интервью»)
+    salary = (parse_salary(labeled_salary) or labeled_salary
+              or parse_salary(body) or text_salary(body))
+    work_format = detect_work_format(labeled_format) or detect_work_format(body)
     grade = ""
     for rx, canon in _GRADE_TOKENS:
         if rx.search(title) or rx.search(body[:200]):
             grade = canon
             break
     employment = ""
-    for rx, canon in _EMPLOYMENT_TOKENS:
-        if rx.search(body):
+    for rx, canon in EMPLOYMENT_TOKENS:
+        if labeled_employment and rx.search(labeled_employment):
             employment = canon
             break
+    if not employment:
+        for rx, canon in EMPLOYMENT_TOKENS:
+            if rx.search(body):
+                employment = canon
+                break
     skills = _extract_skills(body, title)
     contacts = _collect_contacts(body)
 

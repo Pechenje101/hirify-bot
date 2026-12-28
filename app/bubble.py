@@ -28,7 +28,7 @@ import html as html_mod
 import zlib
 
 from .cards import _clean_label, _contact_name, _extra_contacts, _facts_rows, _footer_line, _teaser
-from .parsing import Vacancy, clean_title
+from .parsing import Vacancy, clean_title, normalized_card_facts
 
 # Ограничения Bot API (с запасом)
 MAX_RAW_BYTES = 32_768
@@ -159,7 +159,12 @@ def render_bubble_html(v: Vacancy, limit: int = BUBBLE_DESCRIPTION_LIMIT) -> str
     футер «опубликовано …» (без даты — без футера). Гарантированно влезает
     в лимиты Bot API (32 КБ / 4096 байт zlib-9): при переполнении ужимаем
     описание.
+
+    Сначала normalized_card_facts: факты добираются из описания (формат/
+    занятость/текстовая ЗП), строки-дубли фактов вычищаются — тизер
+    начинается с содержательного текста, а не с повтора фактов (28.12).
     """
+    v = normalized_card_facts(v)
     parts: list[str] = [_BUBBLE_CSS, '<div class="jc">']
 
     head = _head_line(v)
@@ -226,7 +231,9 @@ def render_bubble_caption(v: Vacancy) -> str:
     """Caption виджета (0–1024 символов, обычный текст): заголовок, компания,
     зарплата. Видно в списке чатов, в уведомлениях и в клиентах без
     поддержки виджетов — поэтому всегда что-то осмысленное (и без упоминаний
-    источника вакансий — карточка самодостаточна)."""
+    источника вакансий — карточка самодостаточна). normalized_card_facts
+    добирает ЗП-фразу из описания — и в caption она попадает (28.12)."""
+    v = normalized_card_facts(v)
     bits = [b.strip() for b in (clean_title(v.title), v.company, v.salary) if b and b.strip()]
     if not bits:
         bits = ["Вакансия"]

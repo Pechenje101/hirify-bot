@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
 import re
@@ -940,6 +941,227 @@ def clean_title(title: str) -> str:
     if t and not re.search(r"[A-Za-zА-Яа-яЁё]", t) and re.search(r"\d", t):
         return ""
     return t or raw
+
+
+# ------------------------------------------------- факты из тела вакансии
+# (правка 28.12, заявка владельца: «нужно вынести важную инфу под название
+# вакансии — формат, ЗП, занятость и т.д. — но не всегда из тела вакансии
+# достаётся всё нужное»; и «нужно чтобы инфа не повторялась несколько раз
+# в карточке» — вытащенный факт вычищается из описания, а не дублируется)
+
+# Тип занятости — общие токены для textparse и вычистки фактов из описания
+EMPLOYMENT_TOKENS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?i)\b(?:full[-\s]?time|полн\w*\s+занят\w*|fulltime)\b"), "Full-time"),
+    (re.compile(r"(?i)\b(?:part[-\s]?time|частичн\w*\s+занят\w*|parttime)\b"), "Part-time"),
+    (re.compile(r"(?i)\b(?:contract|контракт\w*|подряд)\b"), "Contract"),
+    (re.compile(r"(?i)\b(?:internship|стажировка)\b"), "Internship"),
+]
+
+# Текстовая ЗП — без чисел: «Компенсация по итогам интервью», «ЗП: Обсуждаемо»,
+# «зарплата по итогам собеседования», «Salary: negotiable». Числа собирает
+# parse_salary (textparse), здесь — то, что числом не пишут.
+_TEXT_SALARY_RES = [
+    # «Компенсация по итогам/результатам интервью/собеседования» — фраза целиком
+    re.compile(r"(?i)\bкомпенсац\w+\s+по\s+(?:итогам|результатам)\s+(?:интервью|собесед\w+)"
+               r"(?:\s+с\s+кандидатом)?"),
+    # «зарплата/ЗП по итогам собеседования» — тоже целиком
+    re.compile(r"(?i)\b(?:зарплат\w*|зп)\s+по\s+(?:итогам|результатам)\s+(?:интервью|собесед\w+)"),
+    # «ЗП: Обсуждаемо», «Зарплата: обсуждается с кандидатом», «Salary: negotiable»,
+    # «оплата: по договорённости», «ЗП: по итогам интервью» — в ЗП идёт ЗНАЧЕНИЕ
+    re.compile(r"(?i)\b(?:зарплат\w*|зп|оплата(?:\s+труда)?|компенсац\w+|доход|salary|вилка)\s*[:—-]\s*"
+               r"(?P<val>обсужда\w*|negotiable|competitive|по\s+договор[её]нн\w+|договорная|"
+               r"по\s+(?:итогам|результатам)\w*(?:\s+(?:интервью|собесед\w+))?|индивидуальн\w*)"
+               r"(?:\s+(?:с\s+кандидатом|индивидуально|на\s+собесед\w+))*"),
+    # «обсуждается на собеседовании» без метки
+    re.compile(r"(?i)\bобсуждается\s+на\s+собесед\w+"),
+]
+
+
+def _cap_first(s: str) -> str:
+    return s[:1].upper() + s[1:] if s else s
+
+
+def text_salary(text: str) -> str:
+    """Текстовая ЗП из тела вакансии («Компенсация по итогам интервью») или ''.
+
+    Первое совпадение: для меток («ЗП: …») — значение, для цельных фраз —
+    вся фраза. Идёт в 💵-строку карточки, когда числовой парсер пуст.
+    """
+    for rx in _TEXT_SALARY_RES:
+        m = rx.search(text or "")
+        if not m:
+            continue
+        val = (m.groupdict().get("val") or m.group(0)).strip()
+        if val:
+            return _cap_first(val)
+    return ""
+
+
+# Метка-«шапка» строки факта: «Формат: Remote», «Занятость: Full-time»,
+# «ЗП: Обсуждаемо», «Work mode: Remote», «Рекрутер: @hr», «Локация — Португалия»
+_FACTS_LABEL_RE = re.compile(
+    r"(?i)^\s*(?:формат(?:\s+(?:работы|труда))?|work\s*(?:mode|format|type)|"
+    r"занятость|тип\s+занятости|employment(?:\s+type)?|"
+    r"зп|зарплат\w*|зарплатная\s+вилка|вилка|компенсац\w+|оплата(?:\s+труда)?|доход|salary|"
+    r"грейд|grade|локаци\w*|место(?:\s+работы)?|location|city|город|"
+    r"рекрутер|кадровик|hr|контакт\w*|contact|кому\s+писать|куда\s+(?:писать|отклик\w*)|"
+    r"отклик\w*|связ[ьъ]|писать|резюме|cv|description|описание|industry)"
+    r"\s*[::—–-]?\s*"
+)
+# маркер списка в начале строки («🟣 …», «• …», «— …») — на факты не указывает
+_FACTS_BULLET_RE = re.compile(r"^[^\w@#\d]+")
+
+# Один элемент строки-фактов (между разделителями , | / ·): форматы работы
+_FACTS_FMT_ITEM_RE = re.compile(
+    r"(?i)^(?:global\s+remote|remote|hybrid|onsite|on-site|in[-\s]?office|from\s+home|"
+    r"work\s+from\s+(?:home|anywhere)|"
+    r"удал[её]нн\w*|удал[её]нка|дистанцион\w*|гибрид\w*|офис\w*|смешанн\w*|"
+    r"(?:полностью|частично)\s+(?:удал[её]нн\w*|офисн\w*|гибридн\w*|дистанцион\w*)\s+формат(?:\s+работы)?|"
+    r"(?:удал[её]нн\w*|офисн\w*|гибридн\w*)\s+(?:формат(?:\s+работы)?|работа)|"
+    r"офис\s*/\s*удал[её]нка)$"
+)
+# … тип занятости
+_FACTS_EMP_ITEM_RE = re.compile(
+    r"(?i)^(?:full[-\s]?time|part[-\s]?time|fulltime|parttime|contract\w*|internship|"
+    r"freelance|temporary|полн\w*\s+занят\w*|частичн\w*\s+занят\w*|"
+    r"контракт\w*|стажировка|подряд|фул[-\s]?тайм|парт[-\s]?тайм)$"
+)
+# … текстовая ЗП (значение или фраза целиком)
+_FACTS_SAL_ITEM_RE = re.compile(
+    r"(?i)^(?:компенсац\w+\s+по\s+(?:итогам|результатам)\s+(?:интервью|собесед\w+)|"
+    r"(?:зарплат\w*|зп)\s+по\s+(?:итогам|результатам)\s+(?:интервью|собесед\w+)|"
+    r"по\s+(?:итогам|результатам)\s+(?:интервью|собесед\w+)|"
+    r"обсужда\w*(?:\s+(?:с\s+кандидатом|индивидуально|на\s+собесед\w+))?|"
+    r"по\s+договор[её]нн\w+|договорная|negotiable|competitive)$"
+)
+# … служебный шум, который не жалко потерять вместе с вычищенной строкой
+_FACTS_NOISE_ITEM_RE = re.compile(r"(?i)^(?:id\s*[:#]?\s*\w{1,12}|№\s*\d+|n\s*/\s*a)$")
+
+
+def _norm_fact(s: str) -> str:
+    """Сравнение фактов: нижний регистр, без кавычек/скобок и хвостовой пунктуации."""
+    s = (s or "").strip().lower()
+    s = re.sub(r"[«»\"'()\[\]{}]+", " ", s)
+    s = re.sub(r"[,;:!?]+", " ", s)
+    return " ".join(s.split()).rstrip(".").strip()
+
+
+def _contact_norms(v: Vacancy) -> set[str]:
+    """Нормализованные виды контактов: сам юзернейм, @юзернейм, t.me-ссылка."""
+    out: set[str] = set()
+    for c in v.contacts or []:
+        base = (c.value or "").strip().lstrip("@").lower()
+        if base:
+            out |= {base, "@" + base, "t.me/" + base,
+                    "https://t.me/" + base, "telegram.me/" + base}
+        for s in (c.display or "", c.url or ""):
+            s = (s or "").strip().lower()
+            if not s:
+                continue
+            out.add(s)
+            s2 = s.replace("https://", "").replace("http://", "")
+            out.add(s2)
+            out.add(s2.replace("t.me/", ""))
+    return {_norm_fact(x) for x in out if x}
+
+
+def _known_fact_norms(v: Vacancy) -> set[str]:
+    """Нормализованные значения фактов, уже выведенных в шапку карточки:
+    заголовок, компания, ЗП, формат (канон и сырой), занятость, грейд, локация."""
+    vals = [
+        v.title, clean_title(v.title), v.company, v.salary, v.grade,
+        v.location, v.employment_type, v.work_format,
+        detect_work_format(v.work_format or ""),
+    ]
+    return {_norm_fact(x) for x in vals if x and _norm_fact(x)}
+
+
+def _facts_line_verdict(raw: str, known: set[str], contacts: set[str],
+                        salary: str) -> bool:
+    """True — строка описания состоит ТОЛЬКО из фактов шапки карточки.
+
+    Такую строку вычищаем из описания: факт уже показан под заголовком,
+    повторять его в теле — дублировать инфу. Строку с хоть одним посторонним
+    словом НЕ трогаем — это содержательный текст вакансии.
+    """
+    ln = (raw or "").strip()
+    if not ln:
+        return False
+    ln = _FACTS_BULLET_RE.sub("", ln, count=1).strip()
+    m = _FACTS_LABEL_RE.match(ln)
+    if m:
+        label, ln = m.group(0).strip(), ln[m.end():].strip()
+        if not ln:
+            # голая метка («Description:») — вычищаем только пустые бессодержательные
+            return bool(re.search(r"(?i)^(?:description|описание)", label))
+    n = _norm_fact(ln)
+    if n and (n in known or n in contacts or n == _norm_fact(salary)):
+        return True
+    # несколько фактов через разделители: «Remote, Full-time | Компенсация…»
+    items = [x for x in re.split(r"\s*[,|/·•]\s*", ln) if x.strip()]
+    if len(items) < 2:
+        return False
+    real = 0
+    for it in items:
+        ic = it.strip().strip(".,;: ()«»'\"")
+        if not ic:
+            continue
+        ni = _norm_fact(ic)
+        if ni in known or ni in contacts or ni == _norm_fact(salary):
+            real += 1
+            continue
+        if _FACTS_NOISE_ITEM_RE.fullmatch(ic):
+            continue  # «ID: 2942» — шум, но не сам факт
+        if (_FACTS_FMT_ITEM_RE.fullmatch(ic) or _FACTS_EMP_ITEM_RE.fullmatch(ic)
+                or _FACTS_SAL_ITEM_RE.fullmatch(ic)):
+            real += 1
+            continue
+        return False
+    return real > 0
+
+
+def dedupe_description(desc: str, v: Vacancy) -> str:
+    """Описание без строк-дублей фактов (формат/занятость/ЗП/контакт/заголовок).
+
+    Вычищенная строка оставляет пустой след — соседние абзацы смыкаются,
+    тройные переводы строк схлопываем. Смысловой текст не трогаем.
+    """
+    if not desc:
+        return ""
+    known = _known_fact_norms(v)
+    contacts = _contact_norms(v)
+    salary = v.salary or ""
+    kept = [ln for ln in desc.split("\n")
+            if not _facts_line_verdict(ln, known, contacts, salary)]
+    text = "\n".join(kept)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def normalized_card_facts(v: Vacancy) -> Vacancy:
+    """Копия вакансии для РЕНДЕРА карточки: факты, которых не хватило, добираем
+    из описания (ЗП-фраза, формат, занятость), а строки-дубли фактов вычищаем
+    из описания — важная инфа живёт под заголовком ОДИН раз.
+
+    Исходный объект не меняем (дедуп-хэш и матчинг категорий читают сырые
+    поля); работает и для старых payload'ов — канальные посты, уведомления
+    подписчиков и витрина мини-аппа получают одинаково чистую карточку.
+    """
+    nv = copy.copy(v)
+    desc = v.description or ""
+    if not desc:
+        return nv
+    if not nv.salary:
+        nv.salary = text_salary(desc)
+    if not nv.work_format:
+        nv.work_format = detect_work_format(desc)
+    if not nv.employment_type:
+        for rx, canon in EMPLOYMENT_TOKENS:
+            if rx.search(desc):
+                nv.employment_type = canon
+                break
+    nv.description = dedupe_description(desc, nv)
+    return nv
 
 
 def dedup_hash(v: Vacancy) -> str:
