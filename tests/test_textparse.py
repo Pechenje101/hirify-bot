@@ -272,6 +272,68 @@ def test_autodetect_ignores_cookie_and_seeker():
     assert not looks_like_vacancy(seeker)
 
 
+# ------------------------------------------------ детектор v2 (30.12)
+# Живой аудит постов 20 каналов-источников (61 размеченный пост): старый
+# детектор ронял настоящие вакансии и пропускал промо. Кейсы ниже —
+# сокращённые НАСТОЯЩИЕ посты из того аудита (scripts/compare_detectors_live.py).
+
+def test_detector_v2_real_vacancies_without_money():
+    # без зарплаты и без @-контакта: роль в титульной зоне + структура = 3 маяка
+    cpo = ("Chief Product Officer\nInternational iGaming, Кипр\n\n"
+           "Обязанности:\n— Формировать и реализовывать продуктовую стратегию.")
+    assert looks_like_vacancy(cpo)
+    # бот-формат «CMO (Tier-3) | ID: 2653»: роль — аббревиатура, шапка-таблица
+    bot_fmt = ("CMO (Tier-3) | ID: 2653\n\nCompany: NDA\nIndustry: iGaming\n"
+               "Work mode: Remote\n\nDescription:\nИщем сильного CMO в продукт.")
+    assert looks_like_vacancy(bot_fmt)
+    # хэштеговый формат cryptoheadhunter: «Резюме в лс» — инструкция отклика,
+    # НЕ соискатель (старый детектор ронял именно на этом)
+    hashtags = ("#Вакансия #Operator #Remote #Удаленно\n\n"
+                "Требуется Оператор по работе с долгами\n\n"
+                "Обязанности:\nЗвонить клиентам. Резюме в лс: @hr")
+    assert looks_like_vacancy(hashtags)
+    # текстовая зарплата «по итогам собеседования» — весомый маяк (+2)
+    compliance = ("Head of Compliance\n\nУдаленно, зарплата по итогам собеседования\n\n"
+                  "Международная компания ищет главу комплаенса.")
+    assert looks_like_vacancy(compliance)
+
+
+def test_detector_v2_rejects_promo_and_fake_money():
+    # НГ-поздравление: «переслали более 10 тысяч раз» — не зарплата вакансии;
+    # в титульной зоне нет роли → гейт
+    greeting = ("Дорогие читатели, мы поздравляем вас с наступающим Новым годом!\n\n"
+                "Весь год команда агентства LENKEP помогала вам находить работу. "
+                "Мы опубликовали в этом канале более 700 вакансий. Посты собрали "
+                "1,9 млн просмотров, и их переслали более 10 тысяч раз.")
+    assert not looks_like_vacancy(greeting)
+    # реклама обменника: «покупка от 1 000 ₽» — лимиты обмена, не зарплата
+    swap_ad = ("Найти работу в Web3 — полдела. Получить заработанное в рублях — "
+               "уже отдельная история.\n\nВ нашей сфере уже никого не удивишь "
+               "зарплатой в USDT.\nПокупка от 1 000 ₽, продажа от 3 000 ₽.\n"
+               "Контакты: @swap")
+    assert not looks_like_vacancy(swap_ad)
+    # прайс РАЗМЕЩЕНИЯ: «#Вакансия 2500₽ (осталось: 7 постов)» — хэштег с ценой
+    # не считается (живая жалоба владельца на мусор в конвейере)
+    price_list = ("Внимание! Планируете закрыть значимые вакансии или начать "
+                  "новую карьеру в 2027?\n\nВ новогодние праздники действуют "
+                  "скидки на размещение постов!\n#Вакансия 2500₽ (осталось: 7 постов);\n"
+                  "#Резюме 1500₽ (осталось: 10 постов).\nКонтакты: @Phenex_BH")
+    assert not looks_like_vacancy(price_list)
+
+
+def test_detector_v2_rejects_seekers_in_all_guises():
+    # «Ищу новые возможности на позицию…» — живой соискатель из HRCPAgram,
+    # старый детектор такое пропускал как вакансию
+    seeker = ("AFFILIATE MANAGER | iGaming | GEO: Uzbekistan\n\n"
+              "Всем привет! 👋 Ищу новые возможности на позицию Affiliate Manager "
+              "в Gambling / Betting.\nБолее 3 лет опыта.")
+    assert not looks_like_vacancy(seeker)
+    # хэштег #резюме — заголовок резюме-постов cryptoheadhunter/gambling_vacancy
+    resume_tag = ("#резюме\n\nCEO / COO / Deputy CEO\n\nОпыт:\n• 9+ лет.\n"
+                  "• Вертикали — iGaming/ Sweepstakes/ Affiliate.")
+    assert not looks_like_vacancy(resume_tag)
+
+
 # ------------------------------------------------ отраслевые штампы (19.12)
 # Посты-«бегущие строки» источников: «IGAMING | MIDDLE+ / SENIOR DATA
 # ENGINEER» — индустрия до разделителя, должность после. Голый штамп

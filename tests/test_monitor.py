@@ -1545,3 +1545,96 @@ def test_db_prune_disabled():
     asyncio.run(mon.poll_once(source="test"))
     assert db.job_status(999) is not None       # выключено — ничего не удалено
     db.close()
+
+
+# ------------------------------------------------ расписание фидов (30.12)
+# ТГ-каналы опрашиваются своим ритмом TG_POLL_MINUTES (анонимно, ~10 мин),
+# hirify-фид — «суточным циклом человека» POLL_MINUTES (60): фоновый цикл
+# (source=auto) ходит по per-feed расписанию, ручные проходы — мимо гейта.
+
+def test_auto_pass_gates_feeds_by_schedule():
+    """Второй АВТО-проход сразу после первого не перечитывает фиды:
+    ТГ-канал ждёт tg_poll_minutes, hirify — poll_minutes (джиттер ≤1.35×)."""
+    now = datetime.now(timezone.utc)
+    posts = {"cpa_people": [_ch_item(1234, VACANCY_POST, _iso(now - timedelta(minutes=5)))]}
+    mon, client, sender, db = _make_channel_monitor(posts)
+    mon.cfg.poll_minutes = 60.0
+    mon.cfg.tg_poll_minutes = 10.0
+    mon._night_slowdown = lambda: 1.0     # ассерты про интервал — без ночного ×3
+    client.feed_items = FEED_ITEMS        # рядом живёт и hirify-фид
+    for it in FEED_ITEMS:                # …но тихий: все его вакансии уже известны
+        db.add_job(it["id"], it["slug"], f"https://hirify.me/jobs/{it['slug']}")
+        db.mark_job(it["id"], "sent")
+    ch_id = channel_job_id("cpa_people", 1234)   # и пост канала тоже — тихий проход
+    db.add_job(ch_id, "cpa_people-1234", "https://t.me/cpa_people/1234")
+    db.mark_job(ch_id, "sent")
+
+    stats = asyncio.run(mon.poll_once(source="auto"))
+    assert stats["total"] == 0             # тихий проход: оба фида прочитаны, нового нет
+    base = time.time()
+    tg_next = mon._feed_next["tg_cpa_people"]
+    hy_next = mon._feed_next["remote"]
+    assert base + 60 * 60 * 0.8 <= hy_next <= base + 60 * 60 * 1.35   # час (джиттер 0.8–1.35)
+    assert base + 10 * 60 * 0.8 <= tg_next <= base + 10 * 60 * 1.35   # 10 мин (джиттер)
+
+    fetches_before = mon._channels.fetches
+    stats2 = asyncio.run(mon.poll_once(source="auto"))
+    assert stats2["total"] == 0                    # гейт: фиды не по расписанию
+    assert mon._channels.fetches == fetches_before  # канал реально не читался
+    assert client.feed_fetches == 1                # hirify тоже не перечитан
+    db.close()
+
+
+def test_manual_pass_bypasses_schedule():
+    """Ручной проход (/fresh, source=test) гейт расписания обходит —
+    юзер попросил свежести, читаем всё сразу."""
+    now = datetime.now(timezone.utc)
+    posts = {"cpa_people": [_ch_item(1234, VACANCY_POST, _iso(now - timedelta(minutes=5)))]}
+    mon, client, sender, db = _make_channel_monitor(posts)
+    mon.cfg.tg_poll_minutes = 10.0
+    asyncio.run(mon.poll_once(source="auto"))      # расписание поставлено
+    fetches_before = mon._channels.fetches
+
+    asyncio.run(mon.poll_once(source="test"))       # ручной: гейта нет
+    assert mon._channels.fetches > fetches_before   # канал прочитан снова
+    db.close()
+
+
+def test_movement_shortens_feed_wait():
+    """Фид с движением переспрашивается быстро (хвост пачки), тихий фид
+    ждёт полного интервала — побёрстово, а не «весь мир через 120 с»."""
+    now = datetime.now(timezone.utc)
+    posts = {"cpa_people": [_ch_item(1234, VACANCY_POST, _iso(now - timedelta(minutes=5)))]}
+    mon, client, sender, db = _make_channel_monitor(posts)
+    mon.cfg.poll_minutes = 60.0
+    mon.cfg.tg_poll_minutes = 10.0
+    mon.cfg.fast_poll_sec = 120.0
+    mon._night_slowdown = lambda: 1.0     # ассерты про интервал — без ночного ×3
+    client.feed_items = FEED_ITEMS
+    for it in FEED_ITEMS:                # hirify-фид тихий: все вакансии известны
+        db.add_job(it["id"], it["slug"], f"https://hirify.me/jobs/{it['slug']}")
+        db.mark_job(it["id"], "sent")
+
+    asyncio.run(mon.poll_once(source="auto"))
+    # канал с новым постом — быстрый повтор ≤ 120 с × джиттер
+    assert mon._feed_next["tg_cpa_people"] <= time.time() + 120 * 1.35
+    # hirify-фид тихий (его посты известны) — ждёт свой час
+    assert mon._feed_next["remote"] >= time.time() + 60 * 60 * 0.8
+    db.close()
+
+
+def test_tg_feed_freshness_uses_own_cursor():
+    """Граница свежести — от ПРОШЛОГО чтения ЭТОГО фида, не от общего
+    last_poll: пост 25-минутной давности не режется 20-минутным окном,
+    если фид читался 40 минут назад (ритм не режает своё же)."""
+    now = datetime.now(timezone.utc)
+    posts = {"cpa_people": [_ch_item(1500, VACANCY_POST, _iso(now - timedelta(minutes=25)))]}
+    mon, client, sender, db = _make_channel_monitor(posts)
+    mon.cfg.fresh_window_min = 20
+    mon.cfg.tg_poll_minutes = 10.0
+    # канал читался 40 минут назад (кругом были ещё ТГ-проходы по 10 мин —
+    # общий last_poll двигали бы они, а не чтение ЭТОГО канала)
+    mon._feed_last["tg_cpa_people"] = time.time() - 40 * 60
+    stats = asyncio.run(mon.poll_once(source="auto"))
+    assert stats["stale"] == 0 and stats["sent"] == 1   # доставлено, не старьё
+    db.close()

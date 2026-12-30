@@ -118,6 +118,20 @@ class Monitor:
         # прошлый проход фида — из БД (переживает эстафету ранов): от него
         # считается граница свежести вакансий
         self._last_poll_ts = self._load_ts("last_poll_ts")
+        # расписание фидов (30.12): у ТГ-каналов и hirify-фида РАЗНЫЕ ритмы —
+        # каналы читаются анонимно каждые tg_poll_minutes, hirify — «суточный
+        # цикл человека» poll_minutes. next — когда фид снова читать в
+        # фоновом цикле (source=auto; /fresh и ручные проходы обходят гейт),
+        # last — курсор свежести фида (граница «после прошлого прохода
+        # ЭТОГО фида», общий last_poll здесь ложно резал бы hirify при
+        # частых ТГ-проходах). Переживают только внутри рана — межрановая
+        # эстафета живёт обычными ключами БД (last_poll_ts, дедуп).
+        self._feed_next: dict[str, float] = {}
+        self._feed_last: dict[str, float] = {}
+        # курсоры «до этого прохода» (снапшот _feed_last на старте прохода —
+        # для границы свежести: граница считается от ПРОШЛОГО чтения фида,
+        # а не от текущего, иначе ритм режал бы своё же)
+        self._feed_ref: dict[str, float] = {}
         # пауза после флага автоматизации — из БД (переживает замещение ранов).
         # Флаг относится к АККАУНТУ: смена cookie (ротация auth-воркфлоу /
         # /setcookie) — чистая история: эскалация и пауза сбрасываются, чтобы
@@ -841,12 +855,14 @@ class Monitor:
 
         Обычный ритм — раз в POLL_MINUTES минут; сразу после находки —
         повторная проверка через FAST_POLL_SEC секунд, чтобы новые карточки
-        уходили практически в момент появления на сайте.
+        уходили практически в момент появления на сайте. ТГ-каналы —
+        расписание TG_POLL_MINUTES (анонимно, по умолчанию каждые 10 мин):
+        сон цикла не длиннее ближайшего фида по расписанию.
         """
         self._running = True
         log.info(
-            "Мониторинг запущен: базовый интервал %.0f мин., повтор после находки — через %.0f c",
-            self.cfg.poll_minutes, self.cfg.fast_poll_sec,
+            "Мониторинг запущен: hirify каждые %.0f мин., ТГ-каналы каждые %.0f мин., повтор после находки — через %.0f c",
+            self.cfg.poll_minutes, self.cfg.tg_poll_minutes, self.cfg.fast_poll_sec,
         )
         if self._automation_until > time.time():
             log.warning(
@@ -868,6 +884,9 @@ class Monitor:
                 await maybe_scheduled(self.cfg, self.db, self.sender)
             except Exception:  # noqa: BLE001
                 log.exception("Регулярные отчёты канала не отработали")
+            due = self._earliest_feed_wait()   # не спать дольше ТГ-ритма:
+            if due is not None and due < wait: # канал с постом 10-минутной
+                wait = due                     # давности ждёт карты каждую мин
             await self._sleep(wait)
         log.info("Мониторинг остановлен")
 
@@ -965,6 +984,11 @@ class Monitor:
         """
         stats = self._new_stats()
 
+        # снапшот курсоров фидов ДО прохода: порог свежести «после прошлого
+        # чтения ЭТОГО фида» — от снапшота, не от текущего (текущее — сейчас,
+        # и ритм резал бы своё же)
+        self._feed_ref = dict(self._feed_last)
+
         # полночь UTC — сброс суточного счётчика бесплатных попыток контактов
         self._reset_attempts_day_if_due()
 
@@ -975,11 +999,26 @@ class Monitor:
         if self.cfg.hirify_source_mode == "rest":
             await self._rest_pass_begin()
 
-        links = await self._collect_links(pages, stats)
+        links = await self._collect_links(pages, stats, source)
         if links is None:  # флаг автоматизации прилетел уже на запросе фида
             return stats
 
         fresh = self._apply_freshness(self._dedup_fresh(links), stats)
+
+        # ДВИЖЕНИЕ ПОВЁРСТОВО (30.12): фид, где появились новые посты/вакансии,
+        # переспрашиваем быстро (fast_poll_sec) — хвост пачки; тихие фиды
+        # ждут своего полного интервала. Переполнение (len(fresh) ≥ max_jobs)
+        # — пачка не влезла — тоже быстро все опрошенные фиды. Было глобально
+        # «после находки — весь мир через 120 с», стало: только фиды с
+        # движением (hirify без движения больше не дёргаем лишний раз).
+        moved = {getattr(row[3], "key", "") or "" for row in fresh}
+        moved.discard("")
+        if moved:
+            self._shorten_feed_wait(moved, self.cfg.fast_poll_sec * random.uniform(*POLL_JITTER))
+        if len(fresh) >= max_jobs:
+            self._shorten_feed_wait(
+                set(self._feed_next.keys()), self.cfg.fast_poll_sec)
+
         if not fresh:
             log.debug("Новых вакансий нет")
             return stats
@@ -1056,12 +1095,19 @@ class Monitor:
             log.info("Утренний проход после ночи — фид «метлой»: %d стр. на раздел", pages)
         return pages
 
-    async def _collect_links(self, pages: int, stats: dict) -> Optional[list]:
+    async def _collect_links(self, pages: int, stats: dict, source: str = "manual") -> Optional[list]:
         """(1) источники: ОФИЦИАЛЬНЫЙ REST API (режим rest) или cookie-фид
         (аварийный путь): только свежие ПОЛНЫЕ вакансии; ТГ-каналы —
         анонимное веб-превью t.me/s/<имя> (одна страница последних постов;
         «метла» глубины каналов не касается: свежесть постов ограничена
         окном FRESH_WINDOW_MIN).
+
+        РАСПИСАНИЕ ФИДОВ (30.12): в фоновом цикле (source=auto) каждый фид
+        ходит по СВОЕМУ ритму — анонимные ТГ-каналы/чаты каждые
+        tg_poll_minutes (по умолчанию 10), hirify-фиды каждые poll_minutes
+        («суточный цикл человека» — частота там защищает аккаунт от флага
+        автоматизации, у t.me/s аккаунта нет вовсе). /fresh и ручные проходы
+        читают всё сразу, гейт не действует.
 
         None — сайт пометил автоматизацию уже на запросе ФИДА (cookie-путь):
         пауза поставлена (см. _register_automation), проход останавливаем.
@@ -1071,7 +1117,13 @@ class Monitor:
         """
         links: list[tuple[int, str, str, object, dict, object]] = []
         rest_mode = self.cfg.hirify_source_mode == "rest"
+        gate = source == "auto"   # расписание — только фоновый цикл
         for feed in self.cfg.feeds:
+            if gate and self._feed_next.get(feed.key, 0) > time.time():
+                log.debug("Фид «%s»: не по расписанию ещё %.1f мин — пропускаю",
+                          feed.key, (self._feed_next[feed.key] - time.time()) / 60)
+                continue
+            polled = time.time()
             if getattr(feed, "source", "hirify") == "tg_group":
                 # чаты-источники: бот-участник (Bot API, хендлер групп в
                 # handlers.py) читает мгновенно, а анонимный embed-проход
@@ -1089,6 +1141,7 @@ class Monitor:
                         feed, it, None,
                     ))
                 await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между чатами и каналами
+                self._mark_feed_polled(feed, polled)
                 continue
             if getattr(feed, "source", "hirify") == "tg":
                 posts = await self._fetch_channel_posts(feed)
@@ -1104,10 +1157,12 @@ class Monitor:
                         feed, it, None,
                     ))
                 await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между каналами
+                self._mark_feed_polled(feed, polled)
                 continue
             if rest_mode:
                 links.extend(await self._collect_rest_feed(feed))
                 await asyncio.sleep(self.cfg.fetch_delay_sec)  # вежливость между разделами
+                self._mark_feed_polled(feed, polled)
                 continue
             for page in range(1, max(1, pages) + 1):
                 try:
@@ -1136,7 +1191,48 @@ class Monitor:
                     links.append((job_id, short_slug, f"{self.cfg.hirify_base}/jobs/{full_slug}", feed, it, None))
                 if len(items) < 15:  # в странице фида 15 вакансий — дальше пусто
                     break
+            self._mark_feed_polled(feed, polled)
         return links
+
+    def _mark_feed_polled(self, feed, polled_at: float) -> None:
+        """Фид прочитан сейчас: курсор свежести = время ЧТЕНИЯ, следующий
+        опрос — через интервал фида (ТГ быстрый, hirify «человеческий»,
+        ночью ×3). Движение фида потом СОКРАТИТ интервал (хвост пачки)."""
+        self._feed_last[feed.key] = polled_at
+        self._feed_next[feed.key] = polled_at + self._feed_poll_interval(feed)
+
+    def _feed_poll_interval(self, feed) -> float:
+        """Интервал до следующего опроса фида, с джиттером.
+
+        ТГ-каналы/чаты (анонимные t.me/s, tg_poll_minutes): ночью НЕ
+        замедляются — «человеческий» ритм защищает аккаунт hirify от
+        флага автоматизации, а у анонимного чтения аккаунта нет. hirify —
+        poll_minutes с ночным ×3 (как у спящего человека).
+        """
+        if getattr(feed, "source", "hirify") in ("tg", "tg_group"):
+            base = self.cfg.tg_poll_minutes * 60
+        else:
+            base = self.cfg.poll_minutes * 60 * self._night_slowdown()
+        return base * random.uniform(*POLL_JITTER)
+
+    def _earliest_feed_wait(self) -> Optional[float]:
+        """Секунд до ближайшего фида по расписанию (None — фидов нет).
+
+        Фоновый цикл обязан просыпаться не реже ритма ТГ-каналов, иначе
+        расписание простаивает: сон цикла = min(сон такта hirify, до фида).
+        """
+        now = time.time()
+        nexts = [t for t in self._feed_next.values() if t > now]
+        if not nexts:
+            return None
+        return max(60.0, min(nexts) - now)
+
+    def _shorten_feed_wait(self, feed_keys: set[str], seconds: float) -> None:
+        """Фид с движением/переполнением — повторить быстро (хвост пачки)."""
+        now = time.time()
+        for key in feed_keys:
+            if key in self._feed_next:
+                self._feed_next[key] = min(self._feed_next[key], now + seconds)
 
     def _dedup_fresh(self, links: list) -> list:
         """(2) оставить только невиданные: уникальные в рамках прохода и
@@ -1166,25 +1262,62 @@ class Monitor:
         опубликованное недавно: всё старше границы свежести помечаем
         skipped_stale БЕЗ открытия вакансии (просмотры аккаунта не
         тратим) и навсегда — ретраить старьё незачем.
+
+        Граница — ПОВЁРСТОВО (30.12): «после прошлого прохода ЭТОГО фида».
+        Ритмы теперь разные (ТГ-каналы каждые ~10 мин, hirify каждые 60):
+        общий last_poll фида ложно резал бы публикации hirify возрастом
+        10–30 мин — их прошлый проход был ТГ-проходом и фид не читал.
         """
         if self.cfg.fresh_window_min <= 0:
             return fresh
-        threshold = self._fresh_threshold_ts()
+        thresholds: dict[str, float] = {}
         kept: list[tuple[int, str, str, object, dict]] = []
+        min_threshold = None
         for row in fresh:
-            if self._is_stale(row[4], threshold):
+            feed_key = getattr(row[3], "key", "") or ""
+            if feed_key not in thresholds:
+                thresholds[feed_key] = self._feed_fresh_threshold(row[3])
+            if self._is_stale(row[4], thresholds[feed_key]):
                 self.db.add_job(row[0], row[1], row[2])
                 self.db.mark_job(row[0], "skipped_stale")
                 stats["stale"] += 1
             else:
                 kept.append(row)
         if stats["stale"]:
+            min_threshold = min(thresholds.values()) if thresholds else None
             log.info(
                 "Свежесть: %d вакансий опубликованы раньше границы %s — пропущены",
                 stats["stale"],
-                datetime.fromtimestamp(threshold, tz=timezone.utc).strftime("%d.%m %H:%M UTC"),
+                datetime.fromtimestamp(min_threshold or time.time(), tz=timezone.utc).strftime("%d.%m %H:%M UTC"),
             )
         return kept
+
+    def _feed_fresh_threshold(self, feed) -> float:
+        """Граница свежести для одного фида (UTC-таймстамп).
+
+        Свежесть = «опубликовано не старше FRESH_WINDOW_MIN от сейчас» И
+        «опубликовано после прошлого прохода ЭТОГО фида (минус люфт)».
+        Второе покрывает публикации МЕЖДУ проходами фида: его ритм плавает
+        (джиттер, ночное замедление), и жёсткое окно в одиночку отрезало бы
+        своё же — при POLL_MINUTES=30 публикация возрастом 35 мин обязана
+        уйти. Холодный старт фида (прошлого прохода нет) — только жёсткое
+        окно: первый запуск не должен вываливать всю первую страницу как
+        «новую». Флаг автоматизации — как в _fresh_threshold_ts: публикации,
+        застрявшие на время паузы, не режутся свежестью после её снятия.
+        """
+        threshold = time.time() - self.cfg.fresh_window_min * 60
+        last = self._feed_ref.get(getattr(feed, "key", "") or "", 0.0)
+        if last <= 0:
+            # фид этим раном ещё не читали (холодный старт): прошлый проход
+            # ЛЮБОЙ (из БД) — как раньше; снапшот гарантированно «до прохода»
+            last = self._last_poll_ts
+        since = last - FEED_FRESH_SLACK_SEC
+        if last > 0 and since < threshold:
+            threshold = since
+        if self._automation_last_flag > 0:
+            if time.time() - self._automation_last_flag < AUTOMATION_BACKOFF_MIN[-1] * 60:
+                threshold = min(threshold, self._automation_last_flag + FEED_FRESH_SLACK_SEC)
+        return threshold
 
     async def _process_hirify_job(
         self, job_id: int, slug: str, url: str, feed, item: dict, detail,
